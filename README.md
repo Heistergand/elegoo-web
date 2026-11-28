@@ -97,23 +97,31 @@ Everything then appears under `./elegoo-data` — `reports/`, `gcode-cache/`, `l
 Choose **one** complete example and copy it to `compose.yaml`:
 
 ```bash
-# No AI: only the lean web-service image is downloaded.
+# No AI: build and start only the lean web service.
 cp docker-compose.example.yml compose.yaml
 
 # OR local CPU AI: adds a separate inference worker and model cache.
 cp docker-compose.ai.example.yml compose.yaml
 
-vim compose.yaml  # Set PRINTER_IP and any optional settings.
-docker compose pull
-docker compose up -d
+vim compose.yaml  # Set PRINTER_IP, PRINTER_PASSWORD and any optional settings.
+docker compose up -d --build
 ```
 
 Use one Compose file in the installation directory; do not leave an older
-`docker-compose.yml` alongside `compose.yaml`. No profiles or extra flags are needed.
-The base image contains no Transformers/ONNX runtime. The AI example adds
-`ghcr.io/heistergand/elegoo-web-ai`, with no published worker port. Both images should
-use the same release tag when pinning versions. Until this branch is merged and the
-publish workflow completes, build locally rather than pulling these new images.
+`docker-compose.yml` alongside `compose.yaml`. Both examples build from this checkout
+and use `pull_policy: never`: `elegoo-web-slim:latest` is the base image and
+`elegoo-web-ai:latest` is the worker. These are local tags, not registry download URLs.
+The base image contains no Transformers/ONNX runtime.
+
+In the no-AI example, the worker is excluded by `profiles: ["ai"]`. The AI example
+starts both services without a profile flag and publishes no worker port. Enabling
+only the worker profile does not enable AI in the web service; both `AI_ENABLED`
+and `AI_LOCAL_ENABLED` must also be true for local inference.
+
+For published images, replace the image names with the corresponding registry
+references, remove the `build` blocks, and change `pull_policy` to `always`. Then use
+`docker compose pull` and `docker compose up -d --no-build`. Confirm that the images
+exist in the registry first and use matching release tags for the base and worker.
 
 The base service retains the camera overlay, motion detection, notifications, and
 all printer APIs. Local classification is performed by a CPU worker over the private
@@ -125,7 +133,10 @@ Model weights are downloaded on worker startup, not included in either image.
 `./elegoo-model-cache/models` persists them across container recreation. This matches
 the old container's `./elegoo-model-cache` mount at `/app/.cache`: existing cached
 models can be reused without moving them. Keep this directory when upgrading.
-Set `AI_LOCAL_MODEL` in the Compose `.env` file to change the model in **both** services.
+To change models, set the same `AI_LOCAL_MODEL` value under `environment` in
+**both** `elegoo-web` and `ai-worker`. The web service defaults to
+`Xenova/siglip-base-patch16-224`; the worker example sets that value explicitly.
+The examples do not interpolate this value from the Compose `.env` file.
 After a model download failure, check worker logs and restart the worker to retry.
 
 For external VLM **without local inference**, use the no-AI example, set
@@ -136,9 +147,11 @@ example for that. Existing non-Docker installations also need a worker for local
 run `AI_MODEL_CACHE=./data/models pnpm ai:worker` in a separate process and configure
 `AI_WORKER_URL` (default `http://127.0.0.1:8090`).
 
-When switching an existing AI installation off, select the base example and run
-`docker compose up -d --remove-orphans` to stop the old worker as well. This does not
-remove its cached image or model files; they can be kept for later use.
+When switching an existing AI installation off, first run `docker compose down`
+using the active AI configuration, then replace it with the base example and run
+`docker compose up -d`. This stops both old containers before starting the base alone.
+Images, model cache and application data remain available. Do not rely on
+`--remove-orphans` to stop a worker still declared under an inactive profile.
 
 Local development and isolated verification (no real printer):
 
@@ -158,8 +171,7 @@ docker compose -f compose.sandbox.yaml up -d --build
 docker compose -f compose.sandbox.yaml down
 ```
 
-For a local Compose build, uncomment `build` in the chosen example and use
-`docker compose up -d --build --pull never`. For tests use a TEST-NET printer address,
+The examples already enable local builds. For tests use a TEST-NET printer address,
 disable Telegram, and publish test ports bound to loopback. Never run a second MQTT
 client against the live printer. Windows Docker Desktop supports these Linux images;
 Git Bash users may need `MSYS_NO_PATHCONV=1` when passing Linux paths to `docker run`.
@@ -169,6 +181,8 @@ and AI images independently for amd64 and arm64. Full development installs inclu
 the worker dependencies; production image installs are filtered per workspace package.
 
 ### Image tags
+
+These tags describe published registry images, not the locally built example tags.
 
 | Tag | What it is |
 |-----|------------|
@@ -208,7 +222,8 @@ cache mount.
 | `BIND_ADDRESS` | `0.0.0.0` | Interface both HTTP servers listen on. IPv4 only — see [`.agents/security.md`](.agents/security.md) before narrowing it in production |
 | `CAMERA_ENABLED` | `true` | Enable camera MJPEG proxy |
 | `CAMERA_URL` | `http://<PRINTER_IP>:8080` | Override camera URL. Applies to the `PRINTER_IP` printer only; a saved connection preset uses `http://<its address>:8080` |
-| `CONNECTION_PRESETS_API` | `false` | Allow adding, removing and switching saved printer connection presets from Settings (`/api/printers`). Off by default because the API has **no authentication**: with it on, anyone who can reach the service can re-point it at another address. Listing presets always works. `PRINTER_IP` is always the built-in default preset, and `PRINTER_PASSWORD` is only ever sent to that printer |
+| `SERVICE_API_KEY` | — (writes open) | Shared key that every `/api/*` **write** needs: uploads, the print queue, settings changes, debug commands and connection presets — and every `/ws` printer command that is not a proven read (the WebSocket stream itself stays open). Send it as `Authorization: Bearer <key>` or `X-Api-Key: <key>` (on `/ws`, as an `{"type":"auth","key":"…"}` frame or on the upgrade request); in the web UI, enter it under **Settings → API key**. At least 32 characters (`openssl rand -hex 32`), or the service refuses to start. Reads stay open — status, metrics, `/api/metrics/prometheus` and the camera — but a **wrong** key is refused on any request. Unset keeps writes open and logs a warning at startup; `/api/health` reports `writeAuth: "enabled"` or `"disabled"`. The `/mcp` control tools need it too, as a Bearer header on every request — see [MCP.md](MCP.md#authentication). OctoPrint writes need it too, on `/octoprint/*` and `:7125/api/*` (ELEG-143; refused with 403) — see [Slicers](#slicers-octoprint-host). Moonraker writes need it too, on `/moonraker/*` and on `:7125` HTTP and WebSockets (ELEG-142; refused with Moonraker's 401) — see [Moonraker clients](#moonraker-clients) for what that means for KlipperScreen, Mainsail and Fluidd. Every write surface is enforced once the key is set — see [`.agents/security.md`](.agents/security.md) |
+| `CONNECTION_PRESETS_API` | `false` | Allow adding, removing and switching saved printer connection presets from Settings (`/api/printers`). Off by default: with it on, anyone who can make a write can re-point the service at another address — set `SERVICE_API_KEY` too, so that takes the key. Listing presets always works. `PRINTER_IP` is always the built-in default preset, and `PRINTER_PASSWORD` is only ever sent to that printer |
 | `CORS_ALLOWED_ORIGINS` | — (same-origin) | Comma-separated origins allowed to make cross-origin requests to `/api/*`, `/mcp`, `/moonraker/*`, `/octoprint/*` and `:7125`. Unset means **no cross-origin access**. `*` restores the old allow-everything behaviour |
 | `TELEGRAM_BOT_TOKEN` | — | Telegram bot token (enables notifications) |
 | `TELEGRAM_CHAT_ID` | — | Telegram chat ID — where notifications are **sent** |
@@ -248,10 +263,32 @@ All persistent data lives under `/app/data` inside the container:
 | 8088 | HTTP/WS | Web UI, REST API, WebSocket, camera proxy, MCP |
 | 7125 | HTTP/WS | Moonraker compatibility API (for Mainsail/Fluidd/KlipperScreen) |
 
+### Moonraker clients
+
+With `SERVICE_API_KEY` set, the Moonraker layer — `/moonraker/*`, the `:7125` HTTP routes
+and both `:7125` WebSockets — answers reads to anyone and refuses writes (print control,
+emergency stop, G-code, file/queue/history/webcam changes, restarts) with Moonraker's own
+`401 Unauthorized` until the key is presented. **KlipperScreen works**: put the key in its
+`moonraker_api_key` option and it sends it in `server.connection.identify`. HTTP clients
+send it as `X-Api-Key` (or `Authorization: Bearer`). **Mainsail and Fluidd connect
+read-only**: neither can send a static API key, so they show status, temperatures, files
+and the camera, and their controls are refused. Whether Fluidd gets a write path is a
+separate decision (ELEG-145).
+
+### Slicers (OctoPrint host)
+
+OrcaSlicer, PrusaSlicer and other slicers with an **OctoPrint** physical-printer type can
+point at `http://<host>:7125` or `http://<host>:8088/octoprint`. When `SERVICE_API_KEY` is
+set, enter that key in the printer's **API Key** field: the slicer sends it as
+`X-Api-Key`, and every OctoPrint write (print start/cancel/pause, temperatures, jogging
+and homing) needs it. Without it, writes are refused with **403**; a **wrong** key is refused
+on every request, so the slicer's "Test" button tells you whether the key is right. With
+`SERVICE_API_KEY` unset, leave the field empty.
+
 ## Prerequisites
 
-- Node.js 22.13+
-- pnpm 11. The exact version is pinned by `packageManager` in `package.json`, and an older `pnpm` switches to it by itself.
+- Node.js 22.22.2+
+- pnpm 12. The exact version is pinned by `packageManager` in `package.json`. A pnpm 10 or 11 global switches to it by itself; a different pnpm 12+ global does not, and `pnpm gates` fails on a major mismatch.
 - An Elegoo CC2 printer on the same network, set to **LAN-only mode**
 
 ## Quick Start

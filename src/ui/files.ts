@@ -13,6 +13,8 @@ import {
 } from './helpers';
 import { requestPrintDialog } from './print-dialog';
 import { addToPrintQueue } from './print-queue';
+import { confirmDialog } from './confirm-dialog';
+import { NEEDS_API_KEY_MESSAGE, applyApiKey, notifyIfUnauthorized } from './api-key';
 import { type ListControls, createListControls } from './list-controls';
 
 let currentSource: 'local' | 'u-disk' = 'local';
@@ -246,9 +248,14 @@ function showFilePopover(file: FileEntry, anchor: HTMLElement): void {
     a.click();
     a.remove();
   });
-  el.querySelector('.file-popover-delete')?.addEventListener('click', () => {
+  el.querySelector('.file-popover-delete')?.addEventListener('click', async () => {
     closeFilePopover();
-    if (confirm(`Delete ${file.filename}?`)) {
+    const ok = await confirmDialog(`Delete ${file.filename}?`, {
+      title: 'Delete file',
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (ok) {
       _popoverClient?.sendCommand(1047, { storage_media: currentSource, file_path: [fullPath] });
       setTimeout(() => {
         _popoverClient?.sendCommand(1044, {
@@ -715,6 +722,7 @@ async function uploadFile(file: File, client: CommandSender): Promise<void> {
   try {
     const xhr = new XMLHttpRequest();
     xhr.open('POST', `/api/files/upload?source=${encodeURIComponent(source)}`);
+    applyApiKey(xhr); // ELEG-139: the upload is a gated write
 
     xhr.upload.addEventListener('progress', (e) => {
       if (e.lengthComputable) {
@@ -735,6 +743,7 @@ async function uploadFile(file: File, client: CommandSender): Promise<void> {
           } catch {
             /* ignore */
           }
+          if (notifyIfUnauthorized(xhr.status)) msg = NEEDS_API_KEY_MESSAGE;
           reject(new Error(msg));
         }
       };
