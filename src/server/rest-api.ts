@@ -9,6 +9,7 @@
  *   GET /api/stream    — MJPEG stream proxy (single upstream, fan-out to all clients)
  *   GET /api/stream/overlay — MJPEG stream with status text overlay
  *   GET /api/health    — Service health check (incl. the deployed build stamp)
+ *   GET /api/update    — Read-only update availability (opt-in via UPDATE_CHECK_ENABLED)
  *   GET /api/files/download — Proxy file download from printer
  *   POST /api/files/upload  — Proxy file upload to printer (chunked PUT)
  *   GET /api/timelapse/video?url=<timelapse_url> — Stream a timelapse video from the printer
@@ -18,9 +19,9 @@
 import type { ClientRequest, IncomingMessage, ServerResponse } from 'http';
 import { request as httpRequest } from 'http';
 import { createHash } from 'crypto';
-import { writeFile, readdir, readFile, mkdir, stat, unlink, rename } from 'fs/promises';
+import { writeFile, readdir, readFile, mkdir, stat, unlink, rename, utimes } from 'fs/promises';
 import { createReadStream, createWriteStream, existsSync } from 'fs';
-import { join, resolve, extname } from 'path';
+import { basename, join, resolve, extname } from 'path';
 import { PassThrough } from 'stream';
 import sharp from 'sharp';
 import type { StateStore } from './state-store.js';
@@ -32,10 +33,34 @@ import type { PrintQueue } from './print-queue.js';
 import { handlePrintQueueRequest } from './print-queue-routes.js';
 import { generateReportPDF } from './print-report-pdf.js';
 import { getBuildInfo } from './build-info.js';
+import { disabledUpdateStatus, type UpdateChecker } from './update-check.js';
 import { applyCors, corsHeaders } from './cors.js';
 import { guardHttp } from './write-auth.js';
 import { captureLogDir, gcodeCacheDir } from './data-paths.js';
+import {
+  LOCAL_STORAGE,
+  USB_STORAGE,
+  downloadPathFor,
+  gcodeLocation,
+  normalizeStorage,
+  startedLocation,
+  type GcodeLocation,
+} from './gcode-location.js';
+import {
+  isCachedFresh,
+  isListed,
+  listedNamed,
+  listedStamp,
+  recordDownloaded,
+  removeCachedSource,
+  writeCachedSource,
+} from './gcode-freshness.js';
 import { getLogger } from './logger.js';
+import {
+  printerDownloadGate,
+  type DownloadPriority,
+  type ReleaseDownload,
+} from './printer-download-gate.js';
 import {
   buildPrinterDownloadPath,
   resolveTimelapseUpstream,
@@ -47,9 +72,11 @@ import {
   SUB_STATUS_NAMES,
   SPEED_MODE_NAMES,
   EXCEPTION_NAMES,
+  isPaused,
   mqttPhaseMessage,
 } from '../types.js';
-import type { CameraHealth, FanInfo } from '../types.js';
+import { isJobActive } from '../types.js';
+import type { CameraHealth, FanInfo, PrinterStatus } from '../types.js';
 import {
   CameraEvidence,
   type CameraHealthInput,
@@ -84,16 +111,25 @@ let activeCapture: { file: string } | null = null;
 // ── Gcode file cache ────────────────────────────────────────────
 // Path helpers live in data-paths.ts so DATA_DIR is honoured — this used to be
 // join(process.cwd(), 'data', 'gcode-cache'), which ignored it (ELEG-70).
-const GCODE_CACHE_MAX = 10; // keep at most N cached files
+export const GCODE_CACHE_MAX = 10; // keep at most N cached files
 
 // Keyed by printer identity as well as file name (ELEG-105) — two presets
 // routinely hold a same-named file (a slicer's default export name) with
 // different contents, and the cache dir is shared process-wide. `printerKey`
 // is `config.printerIp`, which already follows the active preset (ELEG-95).
-export function gcodeCacheKey(printerKey: string, fileName: string): string {
-  return (
-    createHash('sha256').update(`${printerKey}\0${fileName}`).digest('hex').slice(0, 16) + '.gcode'
-  );
+//
+// And by location (ELEG-206): `fileName` is the path on its storage (`models/a.gcode` in a
+// subfolder, see gcode-location.ts), so the directory is always part of the key. The local
+// storage hashes exactly what it always did — a local-root key is byte-identical to the key
+// before ELEG-206, so caches made then stay valid. Any other storage adds the storage, so a
+// file on the USB drive never shares a key with a same-named local one.
+export function gcodeCacheKey(printerKey: string, fileName: string, storage?: unknown): string {
+  const loc = gcodeLocation(fileName, storage);
+  const material =
+    loc.storage === LOCAL_STORAGE
+      ? `${printerKey}\0${loc.path}`
+      : `${printerKey}\0${loc.storage}\0${loc.path}`;
+  return createHash('sha256').update(material).digest('hex').slice(0, 16) + '.gcode';
 }
 
 async function ensureCacheDir(): Promise<void> {
@@ -105,11 +141,18 @@ export async function cacheGcodeBuffer(
   fileName: string,
   data: Buffer,
   config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
 ): Promise<void> {
   try {
     await ensureCacheDir();
-    const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const key = gcodeCacheKey(config.printerIp, fileName, storage);
+    const cachePath = join(gcodeCacheDir(), key);
     await writeFile(cachePath, data);
+    // These bytes replace whatever the listing reports now; the next listing that
+    // differs is this upload arriving, and is adopted (ELEG-207).
+    await writeCachedSource(key, {
+      uploadedOver: listedStamp(config.printerIp, fileName, storage) ?? null,
+    });
     await evictOldCache();
     log.info(`Cached uploaded gcode: ${fileName} (${data.length} bytes)`);
   } catch (err) {
@@ -117,15 +160,103 @@ export async function cacheGcodeBuffer(
   }
 }
 
-async function getCachedGcode(fileName: string, config: ServiceConfig): Promise<string | null> {
+/**
+ * The cached copy of `fileName`, or null when there is none or it is stale — the printer's
+ * latest listing reports a different version of that name than the one cached (ELEG-207).
+ * Every cache read goes through here: the download proxy (before and after its gate
+ * wait), `precacheGcodeAsync` (likewise) and the idle precacher's `isCached`.
+ */
+async function getCachedGcode(
+  fileName: string,
+  config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
+): Promise<string | null> {
   try {
-    const cached = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const key = gcodeCacheKey(config.printerIp, fileName, storage);
+    const cached = join(gcodeCacheDir(), key);
     const s = await stat(cached);
-    if (s.size > 0) return cached;
+    if (s.size === 0) return null;
+    if (!(await isCachedFresh(config.printerIp, fileName, key, storage))) {
+      log.info(`Gcode cache: ${fileName} changed on the printer since it was cached, refetching`);
+      return null;
+    }
+    return cached;
   } catch {
     /* not cached */
   }
   return null;
+}
+
+/**
+ * Whether `fileName` (a path on `storage`, default the local storage) is in the gcode cache
+ * for the active printer, and current (ELEG-201, ELEG-207, ELEG-206).
+ */
+export async function isGcodeCached(
+  fileName: string,
+  config: ServiceConfig,
+  storage: string = LOCAL_STORAGE,
+): Promise<boolean> {
+  return (await getCachedGcode(fileName, config, storage)) !== null;
+}
+
+/**
+ * Where the active print's file is, for the preview (ELEG-206). The printer's status reports
+ * the file's name and nothing about its storage — and whether that name carries a subfolder
+ * is unmeasured — so this is the best evidence available, strongest first:
+ * 1. the print start (1020) this service sent for that file (same path, or same file name);
+ * 2. the storage whose latest recorded listing holds that exact path — local first;
+ * 3. for a bare name, the one recorded listing entry anywhere with that file name, when
+ *    exactly one exists (a subfolder print whose status drops the folder);
+ * 4. a cached copy on the USB drive when there is none on the local storage;
+ * 5. otherwise the local storage at that path, which is what the preview always asked for.
+ * A print started at the printer's own screen from a location no listing has covered, or with
+ * a same-named file in more than one place, can resolve to the wrong one or miss — the status
+ * gives nothing better.
+ */
+export async function resolveGcodeLocation(
+  fileName: string,
+  config: ServiceConfig,
+): Promise<GcodeLocation> {
+  const asked = gcodeLocation(fileName);
+  const started = startedLocation(config.printerIp, fileName);
+  if (started) return started;
+  for (const storage of [LOCAL_STORAGE, USB_STORAGE]) {
+    if (isListed(config.printerIp, asked.path, storage)) return { storage, path: asked.path };
+  }
+  if (!asked.path.includes('/')) {
+    const named = listedNamed(config.printerIp, asked.path);
+    if (named.length === 1) return named[0];
+  }
+  const exists = (storage: string) =>
+    stat(join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, asked.path, storage))).then(
+      (s) => s.size > 0,
+      () => false,
+    );
+  if (!(await exists(LOCAL_STORAGE)) && (await exists(USB_STORAGE))) {
+    return { storage: USB_STORAGE, path: asked.path };
+  }
+  return asked;
+}
+
+/**
+ * Give the cached copies of `oldestFirst` strictly increasing mtimes, one second apart,
+ * ending now (ELEG-201). `evictOldCache` drops the oldest mtime, so this makes eviction
+ * follow the printer's file order rather than the order the files happened to download in.
+ * A plain string is a local path; a file that is not cached is skipped.
+ */
+export async function restampGcodeCache(
+  oldestFirst: readonly (string | GcodeLocation)[],
+  config: ServiceConfig,
+): Promise<void> {
+  const now = Date.now() / 1000;
+  await Promise.all(
+    oldestFirst.map(async (item, i) => {
+      const loc = typeof item === 'string' ? gcodeLocation(item) : item;
+      const t = now - (oldestFirst.length - 1 - i);
+      const p = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, loc.path, loc.storage));
+      await utimes(p, t, t).catch(() => {});
+    }),
+  );
 }
 
 async function evictOldCache(): Promise<void> {
@@ -141,19 +272,66 @@ async function evictOldCache(): Promise<void> {
     );
     entries.sort((a, b) => a.mtime - b.mtime);
     const toRemove = entries.slice(0, entries.length - GCODE_CACHE_MAX);
-    await Promise.all(toRemove.map((e) => unlink(e.path).catch(() => {})));
+    await Promise.all(
+      toRemove.map(async (e) => {
+        await unlink(e.path).catch(() => {});
+        await removeCachedSource(basename(e.path));
+      }),
+    );
   } catch {
     /* ignore */
   }
 }
 
-/** Upstream port and idle timeout of the printer download; injectable for tests. */
+/**
+ * Upstream port and idle timeout of the printer download (injectable for tests), and
+ * `busyReason`: when set, a file that is not in the cache is refused at once with a
+ * 409 carrying this message, instead of asking a printer that will not answer.
+ */
 export interface DownloadUpstreamOptions {
   port?: number;
   timeoutMs?: number;
+  busyReason?: string | null;
+}
+
+export const PRINTER_BUSY_DOWNLOAD_MESSAGE =
+  'The printer does not serve files while a print is running. Try again when the print has finished.';
+
+/**
+ * Why a download would be refused right now, or null to go ahead (ELEG-203). Only a
+ * running, unpaused print: that is the case ELEG-136 measured (no answer, closed at
+ * ~75 s, for any file). Paused is unmeasured, so it still gets the bounded attempt, and
+ * a null status (before the first report) fails open.
+ */
+export function downloadBusyReason(status: PrinterStatus | null | undefined): string | null {
+  const ms = status?.machine_status;
+  if (ms?.status !== 2) return null;
+  if (isPaused(ms.status, ms.sub_status)) return null;
+  return PRINTER_BUSY_DOWNLOAD_MESSAGE;
 }
 
 const PRINTER_DOWNLOAD_TIMEOUT_MS = 120_000;
+
+/**
+ * What the printer's `/download` does while a print is running (ELEG-136, measured
+ * 2026-11-28 on firmware 02.01.01.07): it accepts the TCP connection, never sends
+ * response headers, and closes the socket after ~75 s — for the file being printed
+ * and for any other file alike. Node reports that as `ECONNRESET` ("socket hang up"),
+ * which is not a failure to connect, so it gets its own message (ELEG-200).
+ */
+export const PRINTER_CLOSED_DOWNLOAD_MESSAGE =
+  'The printer closed the download without sending the file. It does not serve files ' +
+  'while a print is running — the preview loads if the file was cached before the ' +
+  'print started, or once the print has finished.';
+
+/** Status and message for an upstream request error that arrived before any response. */
+export function printerDownloadError(code: string | undefined): {
+  status: number;
+  message: string;
+} {
+  if (code === 'ECONNRESET') return { status: 502, message: PRINTER_CLOSED_DOWNLOAD_MESSAGE };
+  return { status: 502, message: 'Failed to connect to printer' };
+}
 
 export async function handleFileDownload(
   res: ServerResponse,
@@ -166,11 +344,14 @@ export async function handleFileDownload(
 ): Promise<void> {
   const port = upstream.port ?? 80;
   const timeoutMs = upstream.timeoutMs ?? PRINTER_DOWNLOAD_TIMEOUT_MS;
+  // The cache key and the printer path both follow the storage (ELEG-206).
+  const storage = normalizeStorage(source);
   // Try serving from cache first (gcode files only)
-  if (isGcode) {
+  const serveFromCache = async (): Promise<boolean> => {
+    if (!isGcode) return false;
     try {
       await ensureCacheDir();
-      const cached = await getCachedGcode(fileName, config);
+      const cached = await getCachedGcode(fileName, config, storage);
       if (cached) {
         log.info(`Download proxy: serving ${fileName} from cache`);
         const s = await stat(cached);
@@ -180,20 +361,37 @@ export async function handleFileDownload(
           'Content-Length': String(s.size),
         });
         createReadStream(cached).pipe(res);
-        return;
+        return true;
       }
     } catch {
       /* cache miss, fall through to printer */
     }
+    return false;
+  };
+  if (await serveFromCache()) return;
+
+  // Not cached, and the printer will not serve it right now: say so at once rather
+  // than holding a connection open for ~75 s that cannot succeed (ELEG-203).
+  if (upstream.busyReason) {
+    log.info(`Download proxy: ${fileName} not cached and the printer is printing, refusing`);
+    res.writeHead(409, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: upstream.busyReason }));
+    return;
   }
 
-  const pathMap: Record<string, string> = {
-    local: '/download',
-    'u-disk': '/download/udisk',
-    'sd-card': '/download/sdcard',
-  };
-  const dlPath = pathMap[source] ?? '/download';
+  // One printer download at a time, user requests ahead of the idle precache (ELEG-205).
+  // The turn is held until the upstream request closes, however it ends.
+  const release = await printerDownloadGate.acquire('user');
+  // The browser may have left while this queued, and the precache may have cached the file.
+  if (res.destroyed || (await serveFromCache())) {
+    release();
+    return;
+  }
+
+  const dlPath = downloadPathFor(storage);
   log.info(`Download proxy: ${fileName} from ${dlPath}`);
+  // The version being fetched, captured before the bytes start (ELEG-207).
+  const sourceStamp = listedStamp(config.printerIp, fileName, storage);
 
   let failed = false;
   let discardPartial: (() => void) | null = null;
@@ -260,7 +458,8 @@ export async function handleFileDownload(
       // `.part` name and only renamed into place once the whole body arrived, so a
       // partial file can never be served from the cache.
       if (isGcode) {
-        const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+        const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
+        const cachePath = join(gcodeCacheDir(), cacheKey);
         const partPath = `${cachePath}.part`;
         const cacheStream = createWriteStream(partPath);
         const tee = new PassThrough();
@@ -277,7 +476,8 @@ export async function handleFileDownload(
         cacheStream.on('finish', () => {
           if (failed || !proxyRes.complete) return;
           rename(partPath, cachePath)
-            .then(() => {
+            .then(async () => {
+              await recordDownloaded(cacheKey, sourceStamp);
               evictOldCache().catch(() => {});
               log.info(`Cached gcode: ${fileName}`);
             })
@@ -293,9 +493,14 @@ export async function handleFileDownload(
       }
     },
   );
+  // 'close' fires when the exchange completes and when the connection is torn down, so
+  // every path (success, error, timeout, client gone) returns the turn.
+  proxyReq.on('close', release);
   proxyReq.on('error', (err) => {
-    log.error(`Download proxy error: ${(err as NodeJS.ErrnoException).code} ${err.message}`);
-    failDownload('upstream error', 502, 'Failed to connect to printer');
+    const code = (err as NodeJS.ErrnoException).code;
+    log.error(`Download proxy error: ${code} ${err.message}`);
+    const { status, message } = printerDownloadError(code);
+    failDownload('upstream error', status, message);
   });
   proxyReq.on('timeout', () => {
     log.error('Download proxy timeout');
@@ -305,48 +510,53 @@ export async function handleFileDownload(
 }
 
 /**
- * Pre-download a gcode file to cache in the background.
- * Called on print start so the preview can be served from cache
- * instead of hitting the printer while it's busy printing.
- */
-export function precacheGcode(fileName: string, config: ServiceConfig, source = 'local'): void {
-  // Fire and forget — errors are logged but don't affect the caller
-  void precacheGcodeAsync(fileName, config, source);
-}
-
-/**
  * Pre-download a gcode file to cache. Returns a promise that resolves
- * with { ok, cached, size } when done.
+ * with { ok, cached, size } when done. The background precache (`gcode-precache.ts`,
+ * ELEG-201) drives this one file at a time while the printer is idle, because the
+ * printer does not serve `/download` mid-print (ELEG-136).
  */
 export async function precacheGcodeAsync(
   fileName: string,
   config: ServiceConfig,
   source = 'local',
+  priority: DownloadPriority = 'user',
+  port = 80,
 ): Promise<{ ok: boolean; cached: boolean; size: number; error?: string }> {
+  let release: ReleaseDownload | null = null;
+  // The cache key and the printer path both follow the storage (ELEG-206).
+  const storage = normalizeStorage(source);
   try {
     await ensureCacheDir();
-    const existing = await getCachedGcode(fileName, config);
+    const existing = await getCachedGcode(fileName, config, storage);
     if (existing) {
       const s = await stat(existing);
       log.info(`Precache: ${fileName} already cached (${s.size} bytes)`);
       return { ok: true, cached: true, size: s.size };
     }
 
-    const pathMap: Record<string, string> = {
-      local: '/download',
-      'u-disk': '/download/udisk',
-      'sd-card': '/download/sdcard',
-    };
-    const dlPath = pathMap[source] ?? '/download';
+    // One printer download at a time (ELEG-205). Re-checked after the wait: another
+    // download may have cached this very file while this one queued.
+    release = await printerDownloadGate.acquire(priority);
+    const afterWait = await getCachedGcode(fileName, config, storage);
+    if (afterWait) {
+      const s = await stat(afterWait);
+      log.info(`Precache: ${fileName} cached while waiting (${s.size} bytes)`);
+      return { ok: true, cached: true, size: s.size };
+    }
+
+    const dlPath = downloadPathFor(storage);
     log.info(`Precache: downloading ${fileName} from ${dlPath}`);
 
-    const cachePath = join(gcodeCacheDir(), gcodeCacheKey(config.printerIp, fileName));
+    const cacheKey = gcodeCacheKey(config.printerIp, fileName, storage);
+    const cachePath = join(gcodeCacheDir(), cacheKey);
+    // The version being fetched, captured before the bytes start (ELEG-207).
+    const sourceStamp = listedStamp(config.printerIp, fileName, storage);
 
     const size = await new Promise<number>((resolve, reject) => {
       const proxyReq = httpRequest(
         {
           hostname: config.printerIp,
-          port: 80,
+          port,
           path: `${dlPath}?X-Token=${encodeURIComponent(config.printerPassword)}&file_name=${encodeURIComponent(fileName)}`,
           method: 'GET',
           timeout: 120_000,
@@ -381,7 +591,8 @@ export async function precacheGcodeAsync(
           cacheStream.on('finish', () => {
             if (failed || !proxyRes.complete) return;
             rename(partPath, cachePath)
-              .then(() => {
+              .then(async () => {
+                await recordDownloaded(cacheKey, sourceStamp);
                 evictOldCache().catch(() => {});
                 log.info(`Precache: cached ${fileName} (${bytes} bytes)`);
                 resolve(bytes);
@@ -410,6 +621,8 @@ export async function precacheGcodeAsync(
     const msg = (err as Error).message;
     log.warn(`Precache failed for ${fileName}: ${msg}`);
     return { ok: false, cached: false, size: 0, error: msg };
+  } finally {
+    release?.();
   }
 }
 
@@ -1038,6 +1251,11 @@ export function createRestRouter(
   /** `/api/printers` — connection presets (ELEG-95); see connection-presets.ts. */
   presetsHandler?: ((req: IncomingMessage, res: ServerResponse) => boolean) | null,
   printQueue?: PrintQueue | null,
+  /**
+   * `/api/update` (ELEG-216). `index.ts` builds the one checker; `null` or omitted means
+   * the route answers "disabled". There is deliberately no fallback construction here.
+   */
+  updateChecker?: UpdateChecker | null,
 ) {
   overlayStore = store;
   if (bridge) {
@@ -1079,6 +1297,21 @@ export function createRestRouter(
     // Print queue (ELEG-35) — after the CORS block so it gets the same policy.
     if (printQueue && handlePrintQueueRequest(req, res, printQueue)) return;
 
+    // Read-only update availability (ELEG-216). After the CORS block and guardHttp, so it
+    // is an open read like the other GETs and a wrong API key is still a 401.
+    if ((req.method || 'GET') === 'GET' && url.split('?')[0] === '/api/update') {
+      const qIdx = url.indexOf('?');
+      const force = qIdx >= 0 && new URLSearchParams(url.slice(qIdx + 1)).get('refresh') === '1';
+      const status = updateChecker
+        ? updateChecker.getStatus({ force })
+        : Promise.resolve(disabledUpdateStatus(config.updateCheckRepo));
+      void status.then((body) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(body));
+      });
+      return;
+    }
+
     if (url === '/api/health') {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(
@@ -1106,6 +1339,12 @@ export function createRestRouter(
           // The camera's state from evidence, with the reason (ELEG-178). Reading it
           // never touches the camera: no probe, the firmware has few client slots.
           camera: currentCameraHealth(config, store),
+          // Whether a print job owns the machine: `true` (printing, paused, or power-loss
+          // recovery), `false` (idle) or `null` while the printer's state is unknown — a
+          // fresh boot before the first status, or a disconnect. `null` is not `false`:
+          // a caller about to interrupt something must treat it as busy (ELEG-215).
+          jobActive:
+            store.status?.machine_status?.status == null ? null : isJobActive(store.status),
           clients: 0, // filled in by ws-transport if needed
           // Which commit is serving this. All-null on an unstamped deploy or a dev
           // run; cached, because this endpoint is polled.
@@ -1506,12 +1745,14 @@ export function createRestRouter(
     }
 
     // ── File download proxy ─────────────────────────────────────────
-    // GET /api/files/download?file=<path>&source=local|u-disk|sd-card
-    // Gcode files are cached on disk so they can be served even when the printer is busy
+    // GET /api/files/download?file=<path>&source=local|u-disk|sd-card|auto
+    // Gcode files are cached on disk so they can be served even when the printer is busy.
+    // `auto` is the preview of the active print, whose storage the printer does not report:
+    // the service resolves it (ELEG-206, `resolveGcodeLocation`).
     if (url.startsWith('/api/files/download') && req.method === 'GET') {
       const params = new URL(url, 'http://localhost').searchParams;
       const fileName = params.get('file');
-      const source = params.get('source') || 'local';
+      const requested = params.get('source') || LOCAL_STORAGE;
       if (!fileName) {
         res.writeHead(400, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ error: 'Missing file parameter' }));
@@ -1520,9 +1761,19 @@ export function createRestRouter(
 
       const isGcode = fileName.toLowerCase().endsWith('.gcode');
       const baseName = fileName.split('/').pop() || 'file';
+      const busyReason = downloadBusyReason(store.status);
 
       // Try cache first, then fall through to printer proxy
-      void handleFileDownload(res, fileName, baseName, source, isGcode, config);
+      void (async () => {
+        // A resolved location is sent in the normal form the precache downloads it under.
+        const loc =
+          requested === 'auto'
+            ? await resolveGcodeLocation(fileName, config)
+            : { storage: requested, path: fileName };
+        await handleFileDownload(res, loc.path, baseName, loc.storage, isGcode, config, {
+          busyReason,
+        });
+      })();
       return;
     }
 
@@ -1541,20 +1792,44 @@ export function createRestRouter(
       return;
     }
 
+    // ── Where a file is (ELEG-223) ──────────────────────────────────
+    // GET /api/files/location?file=<name> — {storage, path}, resolved as the `auto` preview is.
+    // The printer's status names the active print's file but not its storage; the browser asks
+    // here so its 1045/1046 reads go to the storage the file is on. A read: nothing is sent.
+    if (url.startsWith('/api/files/location') && req.method === 'GET') {
+      const fileName = new URL(url, 'http://localhost').searchParams.get('file');
+      if (!fileName) {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'Missing file parameter' }));
+        return;
+      }
+      void resolveGcodeLocation(fileName, config).then(
+        (loc) => {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ storage: loc.storage, path: loc.path }));
+        },
+        (err: Error) => {
+          res.writeHead(500, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: err.message }));
+        },
+      );
+      return;
+    }
+
     // ── List cached gcode files ─────────────────────────────────────
-    // GET /api/files/cached — returns array of filenames that have cached gcode
+    // GET /api/files/cached?file=<path>…&source=local|u-disk — returns array of filenames
+    // that have cached gcode. `source` (default local) applies to every `file` (ELEG-206).
     if (url.startsWith('/api/files/cached') && req.method === 'GET') {
       void (async () => {
         try {
-          await ensureCacheDir();
-          const cacheFiles = await readdir(gcodeCacheDir());
-          const cacheHashes = new Set(cacheFiles.map((f) => f.replace(/\.gcode$/, '')));
           const params = new URL(req.url || '', 'http://localhost').searchParams;
           const checkFiles = params.getAll('file');
+          const storage = normalizeStorage(params.get('source'));
           const cached: string[] = [];
+          // Through the shared helper, so the key and the freshness rule are never
+          // re-derived here (ELEG-220; the bare-name hash had not matched since ELEG-105).
           for (const f of checkFiles) {
-            const hash = createHash('sha256').update(f).digest('hex').slice(0, 16);
-            if (cacheHashes.has(hash)) cached.push(f);
+            if (await isGcodeCached(f, config, storage)) cached.push(f);
           }
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ cached }));
@@ -1709,7 +1984,8 @@ export function createRestRouter(
 
           // Cache the uploaded gcode on the service for preview
           if (fileName.toLowerCase().endsWith('.gcode')) {
-            void cacheGcodeBuffer(fileName, fileData, config);
+            // Under the storage it was uploaded to, not always the local one (ELEG-206).
+            void cacheGcodeBuffer(fileName, fileData, config, normalizeStorage(source));
           }
 
           res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -1743,14 +2019,20 @@ export function createRestRouter(
     if (url === '/api/reports' && req.method === 'GET') {
       if (!reportCollector) {
         res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ reports: [] }));
+        res.end(JSON.stringify({ reports: [], active: false, activePrint: null }));
         return;
       }
       reportCollector
         .listReports()
         .then((reports) => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ reports, active: reportCollector.isActive() }));
+          res.end(
+            JSON.stringify({
+              reports,
+              active: reportCollector.isActive(),
+              activePrint: reportCollector.getActiveSummary(),
+            }),
+          );
         })
         .catch(() => {
           res.writeHead(500, { 'Content-Type': 'application/json' });
@@ -2010,12 +2292,71 @@ function uploadChunk(
   });
 }
 
-/** Stream a timelapse video from the printer, passing Range through so <video> can seek. */
+/**
+ * How long a gated timelapse request may go without an upstream byte before its turn at the
+ * printer download gate is given back (ELEG-212). A paused <video> stops reading, backpressure
+ * stops the upstream, and without this the turn would be held for as long as the tab stays
+ * open. On expiry the upstream request is ENDED (not left open beside the next download) and
+ * the browser's response is destroyed; the video element issues a fresh Range request when the
+ * user resumes or seeks. Below the request's 15 s socket timeout, which bounds the wait for
+ * response headers.
+ */
+export const TIMELAPSE_IDLE_RELEASE_MS = 10_000;
+
+export interface TimelapseProxyOptions {
+  /** Override `TIMELAPSE_IDLE_RELEASE_MS` (tests). */
+  idleMs?: number;
+}
+
+/** Whether a timelapse target reaches the printer's `/download`, and so takes a gate turn. */
+function timelapseHitsDownload(target: TimelapseUpstream | TimelapseDownload): boolean {
+  if ('kind' in target) return true;
+  // An absolute printer URL is passed through as given, so it can name /download as well.
+  return target.path.split('?')[0] === '/download';
+}
+
+/**
+ * Stream a timelapse video from the printer, passing Range through so <video> can seek.
+ *
+ * A request that reaches the printer's `/download` takes a `user` turn at the download gate
+ * first (ELEG-212), one turn per upstream request: a seek or a resume is a new Range request
+ * and queues afresh. The turn is released when that upstream request closes, and the request
+ * is ended after `idleMs` without an upstream byte so a paused video cannot starve other
+ * downloads.
+ */
 export function proxyTimelapseVideo(
   req: IncomingMessage,
   res: ServerResponse,
   config: ServiceConfig,
   target: TimelapseUpstream | TimelapseDownload,
+  options: TimelapseProxyOptions = {},
+): void {
+  if (!timelapseHitsDownload(target)) {
+    streamTimelapse(req, res, config, target, null, 0);
+    return;
+  }
+  const idleMs = options.idleMs ?? TIMELAPSE_IDLE_RELEASE_MS;
+  let clientGone = false;
+  res.on('close', () => {
+    clientGone = true;
+  });
+  void printerDownloadGate.acquire('user').then((release) => {
+    // The browser left (a seek abandons the old request) while this one queued.
+    if (clientGone || res.destroyed) {
+      release();
+      return;
+    }
+    streamTimelapse(req, res, config, target, release, idleMs);
+  });
+}
+
+function streamTimelapse(
+  req: IncomingMessage,
+  res: ServerResponse,
+  config: ServiceConfig,
+  target: TimelapseUpstream | TimelapseDownload,
+  release: ReleaseDownload | null,
+  idleMs: number,
 ): void {
   // A `download` target goes through the printer's authenticated /download endpoint (see
   // buildPrinterDownloadPath for the finding and its provenance). That path carries the
@@ -2070,16 +2411,37 @@ export function proxyTimelapseVideo(
         out['Content-Length'] = String(up.headers['content-length']);
       if (up.headers['content-range']) out['Content-Range'] = String(up.headers['content-range']);
       res.writeHead(status, out);
+      if (release) {
+        armIdle();
+        up.on('data', armIdle);
+      }
       up.pipe(res);
       up.on('error', () => res.destroy());
     },
   );
+
+  // Gated only: no upstream byte for `idleMs` ends the upstream request. Its 'close' below
+  // is the one place the turn is released, so the next download never overlaps this one.
+  let idleTimer: NodeJS.Timeout | null = null;
+  function armIdle(): void {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      log.info(`Timelapse proxy: no bytes for ${idleMs} ms, freeing the printer download turn`);
+      upstream.destroy();
+      res.destroy();
+    }, idleMs);
+  }
+
   upstream.on('error', (err) => {
     log.warn(`Timelapse proxy error: ${err.message}`);
     fail(502, 'Could not fetch video from printer');
   });
   upstream.on('timeout', () => {
     upstream.destroy(new Error('timeout'));
+  });
+  upstream.on('close', () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    release?.();
   });
   res.on('close', () => upstream.destroy());
   upstream.end();

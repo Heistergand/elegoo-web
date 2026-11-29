@@ -14,7 +14,24 @@ import { loadConfig } from './config.js';
 import { MqttBridge } from './mqtt-bridge.js';
 import { StateStore } from './state-store.js';
 import { WebSocketTransport } from './ws-transport.js';
-import { createRestRouter, precacheGcode, resetCameraForPrinterSwitch } from './rest-api.js';
+import {
+  createRestRouter,
+  GCODE_CACHE_MAX,
+  isGcodeCached,
+  precacheGcodeAsync,
+  resetCameraForPrinterSwitch,
+  resolveGcodeLocation,
+  restampGcodeCache,
+} from './rest-api.js';
+import { UpdateChecker, resolveRunningVersion } from './update-check.js';
+import { recordListing } from './gcode-freshness.js';
+import { GcodePrecacher, precacheListParams } from './gcode-precache.js';
+import {
+  locationRef,
+  notePrintStartCommand,
+  notePrintStarted,
+  parseLocationRef,
+} from './gcode-location.js';
 import { handleMcpRequest } from './mcp-server.js';
 import { createOctoPrintRouter } from './octoprint-compat.js';
 import { createMoonrakerRouter } from './moonraker-compat.js';
@@ -112,6 +129,8 @@ if (config.serviceApiKey) {
 
 // --- State Store (shared state for all consumers) ---
 const store = new StateStore(bridge, config.progressInterval);
+// The active print's 1046 asks the storage the file is on (ELEG-224).
+store.resolveActiveLocation = (name) => resolveGcodeLocation(name, config);
 
 // --- Print guard backstop (ELEG-176) — every surface checks first; this catches any that forget ---
 bridge.setCommandGuard((method, params) => printBusyRefusal(method, params, store.status));
@@ -119,11 +138,46 @@ bridge.setCommandGuard((method, params) => printBusyRefusal(method, params, stor
 // --- Print Queue (ELEG-35) — holds the list; every start is a human's explicit request ---
 const printQueue = new PrintQueue(store, bridge, printQueueFile());
 
-// Pre-download gcode to cache when a print starts so the preview
-// can be served from cache instead of hitting the busy printer
+// --- Gcode precache (ELEG-201) — fill the cache while idle; the printer will not serve
+// /download mid-print (ELEG-136). Reads only: 1044 listings and downloads, one at a time.
+// Files are location refs (ELEG-206): local root, local subfolders and the USB drive.
+const precacher = new GcodePrecacher({
+  status: () => store.status,
+  isCached: (ref) => {
+    const loc = parseLocationRef(ref);
+    return isGcodeCached(loc.path, config, loc.storage);
+  },
+  // The only feed of the cache's freshness check (ELEG-207): attributed listings alone.
+  onListing: (files, storage, dir) => recordListing(config.printerIp, files, storage, dir),
+  download: (ref) => {
+    const loc = parseLocationRef(ref);
+    return precacheGcodeAsync(loc.path, config, loc.storage, 'background');
+  },
+  requestList: (storage, dir) => bridge.sendCommand(1044, precacheListParams(storage, dir)),
+  restamp: (oldestFirst) => restampGcodeCache(oldestFirst.map(parseLocationRef), config),
+  max: GCODE_CACHE_MAX,
+  log: getLogger('Precache'),
+});
+store.on('raw', (entry: { direction: string; data: unknown }) => {
+  if (entry.direction !== 'sent') return;
+  precacher.onSent(entry.data);
+  // Which storage a print was started from, for the preview (ELEG-206).
+  notePrintStartCommand(config.printerIp, entry.data);
+});
+store.on('response', (method: number, data: unknown) => {
+  void precacher.onResponse(method, data);
+  if (method === 1002) precacher.onStatus();
+});
+store.on('status', () => precacher.onStatus());
 store.on('print_event', (event: { type: string; filename?: string }) => {
-  if (event.type === 'print_started' && event.filename) {
-    precacheGcode(event.filename, config);
+  if (event.type === 'connected') precacher.onConnected();
+  // The print-start precache stays as a fallback, skipped when the printer is printing.
+  // The status names the file but not its storage, so that is resolved (ELEG-206).
+  if (event.type === 'print_started' && event.filename && event.filename !== 'unknown') {
+    notePrintStarted(config.printerIp, event.filename);
+    void resolveGcodeLocation(event.filename, config).then((loc) =>
+      precacher.requestOnPrintStart(locationRef(loc)),
+    );
   }
 });
 
@@ -157,12 +211,23 @@ const presetsDeps: PresetsRouteDeps = {
   afterSwitch: (p) => {
     applyActivePrinter(p);
     resetCameraForPrinterSwitch(config);
+    precacher.reset();
     // The queue's items, active job and hold all describe the printer that was active
     // when they were made — none of that carries over to the new one (ELEG-107).
     printQueue.resetForPrinterSwitch();
     void persistence.saveNow();
   },
 };
+
+// The one update checker (ELEG-216). Zero outbound requests unless UPDATE_CHECK_ENABLED=true.
+const { comparedVersion, versionLabel } = resolveRunningVersion();
+const updateChecker = new UpdateChecker({
+  enabled: config.updateCheckEnabled,
+  repo: config.updateCheckRepo,
+  intervalHours: config.updateCheckIntervalHours,
+  comparedVersion,
+  versionLabel,
+});
 
 // --- HTTP Server ---
 const restHandler = createRestRouter(
@@ -173,6 +238,7 @@ const restHandler = createRestRouter(
   bridge,
   (req, res) => handlePresetsRequest(req, res, presetsDeps),
   printQueue,
+  updateChecker,
 );
 const octoPrintHandler = createOctoPrintRouter(store, bridge, config);
 const moonrakerHandler = createMoonrakerRouter(store, bridge, config);
@@ -252,6 +318,12 @@ const wsTransport = new WebSocketTransport(httpServer, store, bridge, config);
 
 // Provide service references for status panel
 wsTransport.setServices({ telegram, aiMonitor });
+
+// The precacher's own local-root listing (ELEG-204) must not reach browsers: it would
+// replace a Files view that is showing a USB drive or a subfolder.
+wsTransport.setInternalResponseFilter(
+  (method, data) => Number(method) === 1044 && precacher.owns(data?.id),
+);
 
 // Push print queue changes to browsers rather than having the card poll.
 printQueue.on('change', (queue: unknown) => {

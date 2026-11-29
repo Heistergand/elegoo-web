@@ -2,6 +2,9 @@
 
 A web frontend + backend service for Elegoo Centauri Carbon 2 (CC2) FDM printers. The Node.js service maintains a single MQTT connection to the printer and exposes state to browsers via WebSocket, REST API, and Prometheus metrics.
 
+<img width="1837" height="1042" alt="image" src="https://github.com/user-attachments/assets/b03b7c2d-72e8-4883-a61d-82243d4f65d5" />
+
+
 ## Features
 
 - **Two-panel dashboard**: Resizable sidebar + main grid, collapsible/reorderable cards, responsive breakpoints
@@ -228,6 +231,7 @@ cache mount.
 | `TELEGRAM_BOT_TOKEN` | — | Telegram bot token (enables notifications) |
 | `TELEGRAM_CHAT_ID` | — | Telegram chat ID — where notifications are **sent** |
 | `TELEGRAM_ALLOWED_CHAT_IDS` | `TELEGRAM_CHAT_ID` | Comma-separated numeric sender ids permitted to **issue** bot commands. Anyone else is ignored silently |
+| `TELEGRAM_CONNECTION_NOTIFICATIONS` | `true` | Set to `false` to stop only the "Printer connected" / "Printer disconnected" messages. Print notifications and bot commands are unaffected |
 | `PROGRESS_INTERVAL` | `25` | Notify every N% progress |
 | `DATA_DIR` | `./data` | Data directory for state, reports, logs |
 | `AI_ENABLED` | `false` | Enable AI print monitoring |
@@ -242,6 +246,9 @@ cache mount.
 | `AI_INTERVAL` | `60` | Seconds between AI analysis |
 | `AI_ALERT_THRESHOLD` | `3` | Consecutive alerts before notification |
 | `AI_ALERT_COOLDOWN` | `300` | Seconds between alert notifications |
+| `UPDATE_CHECK_ENABLED` | `false` | Opt-in read-only check against GitHub Releases (`GET /api/update`). Exactly `true` enables it. Off by default: zero outbound network requests. Sends only a fixed `User-Agent`, nothing identifying the install or the printer. Never downloads or installs anything |
+| `UPDATE_CHECK_REPO` | `runnane/elegoo-web` | GitHub `owner/repo` queried when `UPDATE_CHECK_ENABLED=true`. Anything that is not `owner/repo` fails boot |
+| `UPDATE_CHECK_INTERVAL_HOURS` | `6` | Cache duration between GitHub checks, integer `1`-`168`. `?refresh=1` is capped at one fetch per 60 s. Anything else fails boot |
 
 ### Volumes
 
@@ -254,6 +261,7 @@ All persistent data lives under `/app/data` inside the container:
 | `/app/data/moonraker-db.json` | Moonraker compatibility database |
 | `/app/data/reports/` | Print reports with snapshots and PDFs |
 | `/app/data/gcode-cache/` | Downloaded gcode files for 3D preview |
+| `/app/data/gcode-cache-meta/` | Which printer file version each cached gcode file is, so a re-sliced file under the same name is fetched again |
 | `/app/data/logs/` | MQTT capture logs (from debug panel) |
 
 ### Ports

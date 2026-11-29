@@ -14,6 +14,7 @@ import {
 import type { Object3D } from 'three';
 import type { PrinterState } from '../printer-state';
 import { $, fetchTextTimeout } from './helpers';
+import { type DownloadAttempt, decideDownloadAttempt } from './download-attempt';
 import { chartPalette } from './chart-palette';
 import { previewLayerOffset } from './gcode-layer-offset';
 
@@ -37,12 +38,24 @@ interface SceneManagerInternals {
  */
 let preview: GCodePreview | null = null;
 let loadedFile = '';
+/** The `source` `loadedFile` was requested with, so a reload asks for the same file. */
+let loadedSource = 'local';
+/**
+ * The `source` for the active print's file. The printer's status does not say which storage
+ * it is on, so `/api/files/download` resolves it (ELEG-206, `resolveGcodeLocation`).
+ */
+const ACTIVE_PRINT_SOURCE = 'auto';
 let loading = false;
 let lastEndLayer = -1;
 let followMode = localStorage.getItem('gcode-follow') !== 'false';
 let singleLayerMode = localStorage.getItem('gcode-single-layer') !== 'false';
 /** Track last known printer file so we auto-load when print starts */
 let lastPrinterFile = '';
+/**
+ * A file the service refused because the printer was printing (ELEG-203). Loaded once
+ * the print ends, which is what the card promised the user.
+ */
+let pendingAfterPrint: { filename: string; source: string } | null = null;
 
 /** Nozzle indicator mesh */
 let nozzleMesh: Object3D | null = null;
@@ -118,8 +131,8 @@ function updateFilamentColor(state: PrinterState): void {
   if (sig === lastFilamentColor || sig === '') return;
   lastFilamentColor = sig;
   cachedColorMap = state.colorMap;
-  // Colors can only be set at construction, so re-load
-  loadGcode(loadedFile);
+  // Colors can only be set at construction, so re-load — from the same storage (ELEG-206)
+  loadGcode(loadedFile, loadedSource);
 }
 
 /** Throttle full gcode-preview renders (geometry rebuild) to max 2 FPS */
@@ -176,13 +189,20 @@ export function renderGcodePreview(state: PrinterState): void {
     cachedColorMap = state.colorMap;
     lastFilamentColor = state.colorMap.map((c) => `${c.t}:${c.color}`).join(',');
     if (filename !== loadedFile) {
-      setTimeout(() => loadGcode(filename), 3000);
+      // The status names the file but not its storage: the service resolves it, so a print
+      // from the USB drive or a subfolder finds its cached copy (ELEG-206).
+      setTimeout(() => loadGcode(filename, ACTIVE_PRINT_SOURCE), 3000);
     }
   }
 
   // When print stops, keep the preview but reset tracking
   if (!isPrinting && lastPrinterFile) {
     lastPrinterFile = '';
+    if (pendingAfterPrint) {
+      const { filename: pending, source } = pendingAfterPrint;
+      pendingAfterPrint = null;
+      setTimeout(() => loadGcode(pending, source), 3000);
+    }
   }
 
   updateInfo(state);
@@ -260,7 +280,7 @@ function initPreview(colorMap?: Array<{ t: number; color: string }>): GCodePrevi
  * the download proxy and the local file input both end here (ELEG-151: the file
  * input used to skip the first three steps and left the 60fps loop running).
  */
-function finishLoad(p: GCodePreview, filename: string, label: string): void {
+function finishLoad(p: GCodePreview, filename: string, label: string, source = 'local'): void {
   // Stop the library's built-in 60fps animate loop — it calls WebGL render()
   // every frame, leaking ~23 MB/s. We render on-demand instead.
   stopAnimateLoop(p.sceneManager);
@@ -270,6 +290,9 @@ function finishLoad(p: GCodePreview, filename: string, label: string): void {
   p.sceneManager.controls.addEventListener('change', onOrbitChange);
 
   loadedFile = filename;
+  loadedSource = source;
+  // Whatever is on screen now was chosen after the refusal; do not replace it later.
+  pendingAfterPrint = null;
 
   // Set layer slider range
   const totalLayers = p.countLayers;
@@ -293,43 +316,44 @@ export async function loadGcode(filename: string, source = 'local'): Promise<voi
 
   try {
     loading = true;
+    pendingAfterPrint = null;
     if (loadBtn) loadBtn.disabled = true;
     if (statusEl) statusEl.textContent = 'Downloading gcode…';
 
     const url = `/api/files/download?file=${encodeURIComponent(filename)}&source=${encodeURIComponent(source)}`;
-    let resp: Response | null = null;
+    const MAX_ATTEMPTS = 3;
     let gcode: string | null = null;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attemptNo = 1; gcode === null; attemptNo++) {
+      let attempt: DownloadAttempt;
       try {
         // The bound covers the body too, not just the headers (ELEG-131).
         const got = await fetchTextTimeout(url, undefined, 120_000);
-        if (got.bodyError) {
-          // Headers arrived, then the printer stalled or dropped the file. Retrying
-          // would only wait out the bound again, so report it straight away.
-          throw new Error(
-            'The printer did not deliver the file (the download stalled or was cut off). ' +
-              'It may refuse file downloads while printing — try again when the print has finished.',
-          );
-        }
-        resp = got.resp;
-        if (resp.ok) {
-          gcode = got.text;
-          break;
-        }
-        resp = null;
+        if (got.bodyError) attempt = { kind: 'bodyError' };
+        else if (!got.resp.ok)
+          attempt = { kind: 'status', status: got.resp.status, body: got.text };
+        else attempt = { kind: 'ok', text: got.text ?? '' };
       } catch (e) {
-        if ((e as Error).message.startsWith('The printer did not deliver')) throw e;
-        if (attempt < 3) {
-          if (statusEl) statusEl.textContent = `Retry ${attempt}/2 — download failed`;
-          await new Promise((r) => setTimeout(r, 2000));
-        } else {
-          throw e;
+        attempt = { kind: 'network', error: e as Error };
+      }
+      // Only a network-level failure is retried: a non-ok response already waited out
+      // the service's bound on the printer, so its message is shown as is (ELEG-200).
+      const decision = decideDownloadAttempt(attempt, attemptNo, MAX_ATTEMPTS);
+      if (decision.action === 'fail') throw new Error(decision.message);
+      if (decision.action === 'afterPrint') {
+        // Not an error: the printer does not serve files mid-print (ELEG-203).
+        pendingAfterPrint = { filename, source };
+        if (statusEl) statusEl.textContent = decision.message;
+        return;
+      }
+      if (decision.action === 'done') {
+        gcode = decision.text;
+      } else {
+        if (statusEl) {
+          statusEl.textContent = `Retry ${attemptNo}/${MAX_ATTEMPTS - 1} — download failed`;
         }
+        await new Promise((r) => setTimeout(r, 2000));
       }
     }
-    if (!resp || !resp.ok) throw new Error(`Download failed: ${resp?.status ?? 'no response'}`);
-
-    if (gcode === null) throw new Error('Download failed: empty response');
 
     if (statusEl) statusEl.textContent = 'Parsing gcode…';
 
@@ -343,7 +367,7 @@ export async function loadGcode(filename: string, source = 'local'): Promise<voi
     // Process gcode (v3 is async)
     await preview.processGCode(gcode);
 
-    finishLoad(preview, filename, shortName(filename));
+    finishLoad(preview, filename, shortName(filename), source);
   } catch (err) {
     console.error('Gcode preview load error:', err);
     if (statusEl) statusEl.textContent = `Error: ${(err as Error).message}`;

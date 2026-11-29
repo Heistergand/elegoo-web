@@ -5,6 +5,9 @@
  *
  * Server → Client:
  *   { type: "init", sn, attributes, status, canvas, files, ... , serviceStatus }
+ *                                           // chartHistory / aiChartHistory are a bounded
+ *                                           // slice of the store (init-history.ts, ELEG-194);
+ *                                           // eventLog / layerTimes are bounded tails (ELEG-199)
  *   { type: "response", method, data }     // forwarded from printer api_response
  *   { type: "status", data }               // forwarded from printer api_status (delta)
  *   { type: "raw", direction, topic, data } // MQTT raw log entry
@@ -46,6 +49,12 @@ import { getBuildInfo } from './build-info.js';
 import { authorize, checkKey, extractKey } from './write-auth.js';
 import { isReadMethod } from './method-policy.js';
 import { printBusyRefusal } from './print-guard.js';
+import {
+  boundInitHistory,
+  boundTail,
+  INIT_EVENT_LOG_MAX_ENTRIES,
+  INIT_LAYER_TIMES_MAX_ENTRIES,
+} from './init-history.js';
 
 const log = getLogger('WS');
 
@@ -62,6 +71,8 @@ export class WebSocketTransport {
   private statusInterval: ReturnType<typeof setInterval> | null = null;
   private services: ServiceStatusProvider = { telegram: null, aiMonitor: null };
   private startTime = Date.now();
+  private isInternalResponse: ((method: number, data: Record<string, unknown>) => boolean) | null =
+    null;
 
   constructor(
     server: Server,
@@ -96,6 +107,8 @@ export class WebSocketTransport {
 
     // Forward events from state store to all WS clients
     store.on('response', (method: number, data: Record<string, unknown>) => {
+      // A reply to a request the service itself made is not for the browsers (ELEG-204).
+      if (this.isInternalResponse?.(method, data)) return;
       this.broadcast({ type: 'response', method, data });
     });
 
@@ -172,6 +185,16 @@ export class WebSocketTransport {
     this.services = services;
   }
 
+  /**
+   * Replies this predicate accepts are fed to the store but never broadcast to browsers
+   * (ELEG-204: the precacher's own 1044 listing would replace the Files view).
+   */
+  setInternalResponseFilter(
+    isInternal: (method: number, data: Record<string, unknown>) => boolean,
+  ): void {
+    this.isInternalResponse = isInternal;
+  }
+
   private getServiceStatus(): Record<string, unknown> {
     // Detailed MQTT state: 'connected' | 'broker_only' | 'disconnected'
     let mqttState = 'disconnected';
@@ -220,6 +243,9 @@ export class WebSocketTransport {
   }
 
   private sendInit(ws: WebSocket): void {
+    // A bounded slice, never the whole store: 300k points is ~100 MB, past MAX_BACKLOG,
+    // and the client would be dropped and reconnect for ever (ELEG-194).
+    const history = boundInitHistory(this.store.getChartHistory(), this.store.getAIChartHistory());
     const msg = {
       type: 'init',
       connected: this.bridge.isConnected,
@@ -237,11 +263,11 @@ export class WebSocketTransport {
       // URL; the SPA does not read this field today.
       timelapseUrl: this.store.timelapseUrl,
       zones: this.store.zones,
-      layerTimes: this.store.layerTimes,
+      layerTimes: boundTail(this.store.layerTimes, INIT_LAYER_TIMES_MAX_ENTRIES),
       filamentUsage: this.store.getFilamentUsageArray(),
-      chartHistory: this.store.getChartHistory(),
-      aiChartHistory: this.store.getAIChartHistory(),
-      eventLog: this.store.getEventLog(),
+      chartHistory: history.chartHistory,
+      aiChartHistory: history.aiChartHistory,
+      eventLog: boundTail(this.store.getEventLog(), INIT_EVENT_LOG_MAX_ENTRIES),
       serviceStatus: this.getServiceStatus(),
     };
     ws.send(JSON.stringify(msg));

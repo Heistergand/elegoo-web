@@ -12,8 +12,10 @@ import { notifySupport, requestNotifyPermission } from './notify-desktop';
 import { refreshTimestamps } from './relative-time';
 import { loadUISettings, saveUISettings } from './ui-settings';
 import { mountPrinterPresets } from './printer-presets';
+import { syncMobileNavWithTab, tagMobileCards } from './mobile-nav';
 import { syncTabHash } from './tab-route';
 import { API_KEY_SECTION, apiWrite, getApiKey, setApiKey } from './api-key';
+import { loadUpdateStatus } from './update-status';
 
 const STORAGE_KEY = 'elegoo-web-card-layout';
 
@@ -98,6 +100,9 @@ export function applyCardLayout(): void {
       toggleCardCollapse(card.id);
     });
   }
+
+  // Tag cards with their mobile section (an inert data attribute above 800px)
+  tagMobileCards();
 }
 
 // ---- Settings Tab ----
@@ -156,6 +161,8 @@ export function switchToTab(tab: 'dashboard' | 'settings' | 'tools' | 'help' | '
   } else if (tab === 'debug') {
     debugPage?.classList.remove('hidden');
   }
+
+  syncMobileNavWithTab(tab);
 }
 
 /** Render settings content into the settings page (called on tab switch) */
@@ -291,6 +298,14 @@ function buildSettingsHTML(content: HTMLElement): void {
       <h3>AI Local Labels</h3>
       <p class="settings-hint">Customize the CLIP/SigLIP classification labels, their severity types, and detection thresholds.</p>
       <div id="settings-ai-labels">
+        <div class="settings-hint">Loading...</div>
+      </div>
+    </section>
+
+    <section class="settings-section">
+      <h3>Updates</h3>
+      <p class="settings-hint">Read-only check against GitHub releases. Updates are never installed from inside the web app &mdash; update on the host: <code>docker compose pull &amp;&amp; docker compose up -d</code>, or re-run <code>contrib/install.sh</code>.</p>
+      <div id="settings-update-status">
         <div class="settings-hint">Loading...</div>
       </div>
     </section>
@@ -518,6 +533,9 @@ function buildSettingsHTML(content: HTMLElement): void {
   loadTelegramStatus();
   // Load AI label configs
   loadAILabels();
+  // Load read-only update status (ELEG-217)
+  const updateRoot = $('settings-update-status');
+  if (updateRoot) void loadUpdateStatus(updateRoot);
 }
 
 async function loadTelegramStatus(): Promise<void> {

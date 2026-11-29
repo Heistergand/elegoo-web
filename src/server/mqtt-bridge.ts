@@ -227,7 +227,15 @@ export class MqttBridge extends EventEmitter {
     }
 
     if (topic.includes('/register_response')) {
+      // Only the reply to OUR registration counts. `elegoo/#` stays subscribed when the
+      // SN is known, so every other client's register_response arrives here too (the
+      // vendor app, Home Assistant, a second instance). Taken as ours, a foreign success
+      // re-ran init and emitted `connected` again (another Telegram "Printer connected"),
+      // and a foreign `code: 3` marked us rejected (ELEG-189, from PR #158).
+      if (topic !== `elegoo/${this.sn}/${this.requestId}/register_response`) return;
       if (data.error === 'ok') {
+        // A repeated success for a session already up is not a new connection.
+        if (this._connected) return;
         log.info('Registered successfully');
         this._connected = true;
         this._registerAttempts = 0;
@@ -241,7 +249,17 @@ export class MqttBridge extends EventEmitter {
         this.sendCommand(1001, {}); // GET_ATTRIBUTES
         this.sendCommand(1002, {}); // GET_STATUS
         this.sendCommand(2005, {}); // GET_CANVAS_STATUS
-        this.sendCommand(1044, { storage_media: 'udisk', dir: '', offset: 0, limit: 200 }); // GET_FILE_LIST
+        // No connect-time file listing (ELEG-222). It used to ask 1044 for storage 'udisk'
+        // with dir ''. Measured 2026-11-29 on an idle printer with no USB drive inserted,
+        // one read each over the service's own connection: 'udisk'/'' answered
+        // error_code 0 with no file_list at all (the spelling is not recognised as the USB
+        // drive, and StateStore ignores a reply without a file_list, so it changed
+        // nothing); 'u-disk'/'/' answered error_code 1017 (the real spelling, no drive);
+        // 'local'/'/' answered with the full local listing. So the call was a no-op that
+        // still put an empty reply on every browser's wire. Switching it to 'u-disk'/'/'
+        // would be worse: with a drive it would replace StateStore.files with the drive's
+        // files, and without one broadcast an error. Listings are asked for by whoever
+        // needs one: the Files view when opened, and the precache on idle (ELEG-204/206).
         this.emit('connected', this.sn);
       } else if ((data.code as number) === 3) {
         log.warn('Registration rejected: too many clients (max 2). Will retry every 30s...');
@@ -396,18 +414,24 @@ export class MqttBridge extends EventEmitter {
     this.commandGuard = guard;
   }
 
-  sendCommand(method: number, params: Record<string, unknown>): void {
+  /**
+   * Publish one request. Returns the id it was sent under — the id the printer's reply
+   * echoes — or null when nothing was sent (refused, or not connected). The precache uses it
+   * to know its own listings from a browser's with the same params (ELEG-204, ELEG-206).
+   */
+  sendCommand(method: number, params: Record<string, unknown>): number | null {
     const refusal = this.commandGuard?.(method, params) ?? null;
     if (refusal !== null) {
       log.warn(`Dropped method ${method} at the bridge: ${refusal}`);
-      return;
+      return null;
     }
-    if (!this.client || !this.sn) return;
+    if (!this.client || !this.sn) return null;
     this.commandId++;
     const topic = `elegoo/${this.sn}/${this.clientId}/api_request`;
     const msg = { id: this.commandId, method, params };
     this.client.publish(topic, JSON.stringify(msg));
     this.emit('raw', 'sent', topic, msg);
+    return msg.id;
   }
 
   /** Force a reconnect by tearing down the old client and calling connect() again */

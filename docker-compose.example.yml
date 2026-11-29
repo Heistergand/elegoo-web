@@ -55,6 +55,13 @@ services:
       # AI_ALERT_THRESHOLD: "3"          # Consecutive failures before alert (default: 3)
       # AI_ALERT_COOLDOWN: "300"         # Seconds between alerts (default: 300)
 
+      # ── Optional: Update availability check (read-only, opt-in) ──
+      # Off by default: zero outbound requests. When "true", GET /api/update asks the
+      # GitHub Releases API whether a newer release exists. It never installs anything.
+      # UPDATE_CHECK_ENABLED: "false"    # Exactly "true" enables (default: false)
+      # UPDATE_CHECK_REPO: "runnane/elegoo-web"  # GitHub owner/repo to query
+      # UPDATE_CHECK_INTERVAL_HOURS: "6" # Cache duration, integer 1-168 (default: 6)
+
       # ── Optional: Data persistence ────────────────────
       DATA_DIR: /app/data               # Data directory (default: ./data)
 
@@ -69,6 +76,7 @@ services:
       # Option B: Per-directory host paths (uncomment and remove Option A)
       # - ./data/reports:/app/data/reports          # Print reports + snapshots
       # - ./data/gcode-cache:/app/data/gcode-cache  # Downloaded gcode files
+      # - ./data/gcode-cache-meta:/app/data/gcode-cache-meta  # Which version each cached file is
       # - ./data/logs:/app/data/logs                # MQTT capture logs
       #
       # Directories only. Do NOT bind the individual files (state.json,

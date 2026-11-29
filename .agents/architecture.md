@@ -83,6 +83,22 @@ the first match wins, and the static/SPA fallback is last.
    than live data. Layer charts, print history and filament usage all depend on this;
    don't "fix" an empty-looking store by clearing the file.
 
+   The flip side is that restored history can be large: up to 300,000 chart and
+   300,000 AI chart points. The WebSocket `init` frame therefore carries a **bounded
+   slice** of each (`src/server/init-history.ts`, ELEG-194): the last hour of chart
+   points at full resolution, older ones decimated into a 20,000-point budget, the last
+   3,600 AI points, and both together held under 8 MiB. Sent whole, the history once
+   overran `MAX_BACKLOG` (32 MiB), so every fresh browser was dropped and reconnected for
+   ever. The store itself, `state.json` and the REST, MCP and compat readers keep the
+   full history. The same goes for the other two persisted-growing fields (ELEG-199):
+   `eventLog` is the newest 100 entries (the browser's `MAX_ENTRIES` in
+   `src/ui/event-log.ts`; the store keeps 50,000) and `layerTimes` the newest 2,000 (the
+   browser's own cap in `src/printer-state.ts`; the layer chart plots only the last 200).
+   Both are plain tails, not decimated, because the UI never shows anything older. Worst
+   case for the whole frame is the 8 MiB history budget plus well under 1 MiB of the rest,
+   which `init-history.test.ts` pins with 50,000 events and 50,000 layer times in the
+   store. Anything new added to `init` should be bounded the same way.
+
 ## Frontend
 
 `index.html` + `src/main.ts` compose hand-written DOM modules from `src/ui/*.ts` — no
@@ -98,9 +114,24 @@ by `ws-client.ts`. Both are worth knowing about only because their names still r
 plausible in older notes.
 
 `gcode-preview.ts` and `canvas.ts` are the heavy ones (Three.js). Gcode is fetched
-through the service, which pre-caches a file when a print starts
-(`precacheGcode`) — the printer's own HTTP server is slow while printing, and that
-cache is why the preview loads at all mid-print.
+through the service's gcode cache. The printer does not serve `/download` at all while
+printing (ELEG-136), so `src/server/gcode-precache.ts` fills the cache while it is idle
+(ELEG-201): whenever the printer enters idle the service lists the local root, the USB
+drive's root (when one is in) and up to eight subfolders of those roots, one level deep
+(ELEG-206), and queues the newest uncached `.gcode` files across all of them, downloaded
+one at a time and only while `machine_status` is 1. A print-start precache remains as a
+fallback but is skipped while printing. That cache is why the preview loads at all mid-print.
+
+The cache key is the printer, the storage and the path on it (`gcode-location.ts`,
+`gcodeCacheKey`); the local root's key is unchanged from before ELEG-206. The printer's
+status names the active file but **not its storage**, so the preview asks
+`/api/files/download?source=auto` and the service resolves it (`resolveGcodeLocation`): the
+1020 it sent for that file, else the location whose listing holds that path (local first),
+else — for a bare name — the one listed entry anywhere with that file name, else a USB-only
+cached copy, else local. Whether the status names a subfolder print with its folder is
+unmeasured; both forms resolve. Only the precache's own listings are hidden from `/ws`
+(`owns`, by the id the bridge returned) — a browser listing with the same params is the
+browser's.
 
 ## Optional subsystems
 

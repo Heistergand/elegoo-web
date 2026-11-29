@@ -53,6 +53,7 @@ import {
   bindDebugPanel,
   trackStateChanges,
   bindKeyboardShortcuts,
+  setSpoolCalcState,
 } from './ui/dashboard';
 import { renderLog, bindLogControls } from './ui/log';
 import { apiWrite } from './ui/api-key';
@@ -68,8 +69,10 @@ import { maybeAlertForEvent } from './ui/alert-sound';
 import { maybeNotifyForEvent } from './ui/notify-desktop';
 import { startTimestampTicker } from './ui/relative-time';
 import { createFocusTrap } from './ui/focus-trap';
-import { initTabRoute } from './ui/tab-route';
+import { initMobileNav, refreshMobileSectionEmpty } from './ui/mobile-nav';
+import { initTabRoute, revealDashboardIfActive } from './ui/tab-route';
 import { isCameraUnavailable } from './ui/camera-card';
+import { attachCameraZoom } from './ui/camera-zoom';
 import { confirmDialog } from './ui/confirm-dialog';
 import type { PrinterStatus, PrinterAttributes, CanvasInfo, FileEntry } from './types';
 import {
@@ -199,8 +202,7 @@ function showDashboard(): void {
   if (dashboardShown) return;
   dashboardShown = true;
   $('connect-dialog').classList.add('hidden');
-  $('dashboard').classList.remove('hidden');
-  $('dashboard').dataset.connected = 'true';
+  revealDashboardIfActive($('dashboard'), window.location.hash);
 
   if (!controlsBound) {
     controlsBound = true;
@@ -256,6 +258,8 @@ function showDashboard(): void {
     // user cannot see — controls that drive a physical machine. The trap also owns
     // Escape and restores focus to the opener on close.
     let releaseCameraTrap: (() => void) | null = null;
+    // ELEG-158: pinch / wheel / double-tap zoom and drag-to-pan in the enlarged view.
+    const cameraZoom = attachCameraZoom($('camera-modal-content'), cameraModalImg);
 
     const closeModal = () => {
       // Guard: the click handler on the overlay fires for the close button too, so this
@@ -263,6 +267,7 @@ function showDashboard(): void {
       if (cameraModal.classList.contains('hidden')) return;
       cameraModal.classList.add('hidden');
       cameraModalImg.src = '';
+      cameraZoom.reset();
       releaseCameraTrap?.();
       releaseCameraTrap = null;
     };
@@ -270,6 +275,7 @@ function showDashboard(): void {
     cameraWrap.addEventListener('click', () => {
       if (!cameraFeed.src || cameraFeed.alt === 'Camera off' || isCameraUnavailable()) return;
       cameraModalImg.src = cameraFeed.src;
+      cameraZoom.reset();
       cameraModal.classList.remove('hidden');
       // Created after `.hidden` is removed: the trap reads the focusable children, and
       // this repo's `.hidden` class is one of the things it treats as not focusable.
@@ -280,7 +286,12 @@ function showDashboard(): void {
       e.stopPropagation();
       closeModal();
     });
-    cameraModal.addEventListener('click', closeModal);
+    // Only the backdrop closes it. Taps on the image are zoom gestures now (ELEG-158), and
+    // a pan that started on the image and ended over the backdrop is not a close either.
+    cameraModal.addEventListener('click', (e) => {
+      if (cameraZoom.isGestureClick(e.timeStamp)) return;
+      if (e.target === cameraModal) closeModal();
+    });
 
     // Camera expand toggle
     const cameraCard = $('camera-card');
@@ -786,10 +797,19 @@ document.querySelectorAll('.main-tab').forEach((btn) => {
     switchToTab(tab);
   });
 });
-initTabRoute(switchToTab);
 
 // Apply saved card layout
 applyCardLayout();
+setSpoolCalcState(state);
+
+// Initialise mobile bottom-tab navigation (the bar and the section filter are CSS scoped to
+// ≤800px, so above that this only writes inert data attributes)
+initMobileNav(switchToTab);
+
+// Open the tab named in the URL hash last: initMobileNav() resets the bottom nav to the
+// dashboard, so routing first would leave a #settings deep link with the dashboard nav
+// highlighted and the More bar hidden. switchToTab() re-syncs the nav when it routes.
+initTabRoute(switchToTab);
 
 // ---- Sidebar resize handle ----
 {
@@ -805,6 +825,7 @@ applyCardLayout();
   // Restore sidebar visibility
   const wasHidden = localStorage.getItem(SIDEBAR_HIDDEN_KEY) === '1';
   if (wasHidden && sidebar) sidebar.classList.add('sidebar-hidden');
+  refreshMobileSectionEmpty();
 
   if (handle && sidebar) {
     let startX = 0;
@@ -842,6 +863,7 @@ applyCardLayout();
       sidebar.classList.toggle('sidebar-hidden');
       const hidden = sidebar.classList.contains('sidebar-hidden');
       localStorage.setItem(SIDEBAR_HIDDEN_KEY, hidden ? '1' : '0');
+      refreshMobileSectionEmpty();
     });
   }
 }

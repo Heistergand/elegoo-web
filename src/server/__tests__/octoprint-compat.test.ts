@@ -1,5 +1,5 @@
 import { EventEmitter } from 'events';
-import { describe, it, expect, afterEach } from 'vitest';
+import { describe, it, expect, afterEach, vi } from 'vitest';
 import type { IncomingMessage, ServerResponse } from 'http';
 import { StateStore } from '../state-store.js';
 import type { MqttBridge } from '../mqtt-bridge.js';
@@ -236,6 +236,76 @@ describe('getTemperatureData — actual/target/offset shape, degrees Celsius', (
       bed: { actual: 0, target: 0, offset: 0 },
       chamber: { actual: 0, target: 0, offset: 0 },
     });
+  });
+});
+
+/** A request whose body is delivered on the next tick, as the router's readBody expects. */
+function bodyReq(url: string, method: string, body: string): IncomingMessage {
+  const req = new EventEmitter() as unknown as IncomingMessage;
+  Object.assign(req, { url, method, headers: {} });
+  process.nextTick(() => {
+    req.emit('data', Buffer.from(body));
+    req.emit('end');
+  });
+  return req;
+}
+
+describe('createOctoPrintRouter — POST /api/job start picks storage_media per file (ELEG-227)', () => {
+  function captureBridge(): { bridge: MqttBridge; sent: Array<[number, unknown]> } {
+    const sent: Array<[number, unknown]> = [];
+    const bridge = {
+      isConnected: true,
+      sendCommand: (m: number, p: unknown) => {
+        sent.push([m, p]);
+      },
+    } as unknown as MqttBridge;
+    return { bridge, sent };
+  }
+
+  const START = '{"command":"start","filename":"part.gcode"}';
+  const onLocal = async (name: string) => ({ storage: 'local', path: name });
+  const onUsb = async (name: string) => ({ storage: 'u-disk', path: name });
+  const broken = async (): Promise<{ storage: string; path: string }> => {
+    throw new Error('resolver down');
+  };
+
+  async function start(resolver: Parameters<typeof createOctoPrintRouter>[3]) {
+    const { bridge, sent } = captureBridge();
+    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig(), resolver);
+    const { res, status } = fakeRes();
+    router(bodyReq('/octoprint/api/job', 'POST', START), res);
+    await vi.waitFor(() => expect(status()).toBe(204));
+    return sent;
+  }
+
+  it("start of a local file: storage_media is 'local'", async () => {
+    expect(await start(onLocal)).toEqual([
+      [1020, { filename: 'part.gcode', storage_media: 'local' }],
+    ]);
+  });
+
+  it("start of a USB file: 'u-disk' with a leading slash", async () => {
+    expect(await start(onUsb)).toEqual([
+      [1020, { filename: '/part.gcode', storage_media: 'u-disk' }],
+    ]);
+  });
+
+  it("start with a failing resolver: 'local'", async () => {
+    expect(await start(broken)).toEqual([
+      [1020, { filename: 'part.gcode', storage_media: 'local' }],
+    ]);
+  });
+
+  it('control: pause carries no storage_media, and a start without a filename sends nothing', async () => {
+    const { bridge, sent } = captureBridge();
+    const router = createOctoPrintRouter(makeStore(), bridge, stubConfig());
+    const a = fakeRes();
+    router(bodyReq('/octoprint/api/job', 'POST', '{"command":"pause","action":"pause"}'), a.res);
+    await vi.waitFor(() => expect(a.status()).toBe(204));
+    const b = fakeRes();
+    router(bodyReq('/octoprint/api/job', 'POST', '{"command":"start"}'), b.res);
+    await vi.waitFor(() => expect(b.status()).toBe(204));
+    expect(sent).toEqual([[1021, {}]]);
   });
 });
 

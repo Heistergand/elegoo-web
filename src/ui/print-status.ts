@@ -11,6 +11,7 @@ import {
 } from '../types';
 import { maybeShowPowerLossDialog } from './power-loss-dialog';
 import { computePrintTiming } from './print-timing';
+import { filamentDensity } from '../filament-density';
 import { $, formatTime, formatClock, fanPct, escapeHtml, applyDarkThumbnailCheck } from './helpers';
 import { loadUISettings, saveUISettings } from './ui-settings';
 import { setCameraStreamUrlSource, setPrinterReportsCamera } from './camera-card';
@@ -24,18 +25,6 @@ import {
 
 let lastThumbnailFile = '';
 
-// Filament densities (g/cm³) for length calculation
-const FILAMENT_DENSITY: Record<string, number> = {
-  PLA: 1.24,
-  ABS: 1.04,
-  ASA: 1.07,
-  PETG: 1.27,
-  TPU: 1.21,
-  PA: 1.14,
-  PC: 1.2,
-  PVA: 1.23,
-  HIPS: 1.04,
-};
 const FILAMENT_DIAMETER_CM = 0.175; // 1.75mm
 const CROSS_SECTION_CM2 = Math.PI * (FILAMENT_DIAMETER_CM / 2) ** 2;
 
@@ -50,7 +39,7 @@ let _lastMassFlow = 0;
 let _lastPulseTime = 0;
 
 function gramsToMeters(grams: number, filamentType: string): number {
-  const density = FILAMENT_DENSITY[filamentType.toUpperCase()] ?? FILAMENT_DENSITY.PLA;
+  const density = filamentDensity(filamentType);
   const volumeCm3 = grams / density;
   return volumeCm3 / CROSS_SECTION_CM2 / 100;
 }
@@ -152,6 +141,45 @@ function updateCamera(hasCamera: boolean, _printerIp: string): void {
   setPrinterReportsCamera(hasCamera);
 }
 
+/** Where the service resolved the active print's file to; `null` when it could not say. */
+async function fetchFileLocation(name: string): Promise<{ storage: string; path: string } | null> {
+  try {
+    const res = await fetch(`/api/files/location?file=${encodeURIComponent(name)}`);
+    if (!res.ok) return null;
+    const body = (await res.json()) as { storage?: unknown; path?: unknown };
+    if (typeof body.storage !== 'string' || typeof body.path !== 'string' || !body.path)
+      return null;
+    return { storage: body.storage, path: body.path };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Ask the printer for the active print's thumbnail (1045) and detail (1046) on the storage the
+ * file is on (ELEG-223). The printer's status names the file and not its storage, so the service
+ * resolves it (ELEG-206's resolver, `GET /api/files/location`). When that is unavailable the
+ * reads go to `local` at the status's name, as they always did. Both are reads.
+ */
+export async function requestActivePrintFile(
+  state: PrinterState,
+  client: CommandSender,
+  name: string,
+  locate: (name: string) => Promise<{ storage: string; path: string } | null> = fetchFileLocation,
+): Promise<void> {
+  lastThumbnailFile = name;
+  const loc = await locate(name);
+  // The print changed while the service was answering: a newer request owns the card.
+  if (lastThumbnailFile !== name) return;
+  const storage = loc?.storage || 'local';
+  // A resolved path is the normal form (no leading slash); keep the status's own spelling
+  // when it names the same file.
+  const path = loc && loc.path !== name.replace(/^\/+/, '') ? loc.path : name;
+  state.thumbnailRequestQueue.push('print');
+  client.sendCommand(1045, { storage_media: storage, file_name: path });
+  client.sendCommand(1046, { storage_media: storage, filename: path });
+}
+
 export function renderDashboard(state: PrinterState, client: CommandSender): void {
   const s = state.status;
   if (!s) return;
@@ -173,9 +201,7 @@ export function renderDashboard(state: PrinterState, client: CommandSender): voi
     state.thumbnail = null;
     state.thumbnailFailed = false;
     state.fileFilamentUsed = null;
-    state.thumbnailRequestQueue.push('print');
-    client.sendCommand(1045, { storage_media: 'local', file_name: ps.filename });
-    client.sendCommand(1046, { storage_media: 'local', filename: ps.filename });
+    void requestActivePrintFile(state, client, ps.filename);
   }
 
   // Show thumbnail
@@ -189,6 +215,7 @@ export function renderDashboard(state: PrinterState, client: CommandSender): voi
   } else {
     thumbImg.classList.add('hidden');
     thumbPlaceholder.classList.remove('hidden');
+    thumbPlaceholder.classList.toggle('is-text', state.thumbnailFailed);
     thumbPlaceholder.textContent = state.thumbnailFailed ? 'No preview' : '🖨️';
     $('print-thumbnail-wrap').classList.remove('thumbnail-dark');
   }
@@ -387,7 +414,7 @@ export function renderDashboard(state: PrinterState, client: CommandSender): voi
       _lastExtRate = (currentE - _prevE) / dt;
       _lastFlowRate = _lastExtRate * CROSS_SECTION_MM2;
       const activeType = getActiveFilamentType(state);
-      const density = FILAMENT_DENSITY[activeType.toUpperCase()] ?? FILAMENT_DENSITY.PLA;
+      const density = filamentDensity(activeType);
       _lastMassFlow = (_lastExtRate / 10) * CROSS_SECTION_CM2 * density * 1000; // mg/s
     }
     _prevE = currentE;

@@ -10,6 +10,7 @@ import type { MqttBridge } from './mqtt-bridge.js';
 import type { PrinterAttributes, PrinterStatus, CanvasInfo, FileEntry } from '../types.js';
 import { getLogger, getEventLogger } from './logger.js';
 import { methodOf, redactSecretPayload } from './secret-payload.js';
+import { filamentDensity } from '../filament-density.js';
 
 const log = getLogger('State');
 import {
@@ -43,18 +44,6 @@ export interface AIChartPoint {
 
 const AI_CHART_MAX_POINTS = 300_000; // safety valve matching chart data
 
-/** Filament densities (g/cm³) for weight calculation */
-const FILAMENT_DENSITY: Record<string, number> = {
-  PLA: 1.24,
-  ABS: 1.04,
-  ASA: 1.07,
-  PETG: 1.27,
-  TPU: 1.21,
-  PA: 1.14,
-  PC: 1.2,
-  PVA: 1.23,
-  HIPS: 1.04,
-};
 const FILAMENT_RADIUS_MM = 1.75 / 2;
 const CROSS_SECTION_MM2 = Math.PI * FILAMENT_RADIUS_MM * FILAMENT_RADIUS_MM; // ~2.405 mm²
 const CROSS_SECTION_CM2 = Math.PI * (0.175 / 2) ** 2; // in cm² for g/cm³ density
@@ -245,6 +234,8 @@ export class StateStore extends EventEmitter {
   private lastProgressNotified = -1;
   private lastExceptions: number[] = [];
   private totalLayers = 0;
+  /** In-flight 1046 requests: request id -> the filename asked about (ELEG-214). */
+  private fileDetailRequests = new Map<number, string>();
   private pendingPrintStartTimer: ReturnType<typeof setTimeout> | null = null;
   private pendingPrintStartRetries = 0;
   /** Baseline is ready only after the first full status (method 1002) is processed */
@@ -253,6 +244,12 @@ export class StateStore extends EventEmitter {
   private lastAutoReportId: number | null = null;
   /** Periodic full-status poll timer (active during printing) */
   private statusPollTimer: ReturnType<typeof setInterval> | null = null;
+  /**
+   * Where the active print's file is (ELEG-224). Injected by `index.ts` from ELEG-206's
+   * resolver, because `rest-api.ts` imports this module and importing it back is a cycle.
+   */
+  resolveActiveLocation: ((fileName: string) => Promise<{ storage: string; path: string }>) | null =
+    null;
 
   constructor(
     private bridge: MqttBridge,
@@ -297,6 +294,7 @@ export class StateStore extends EventEmitter {
     // Feeds the raw log, every `/ws` client and `/api/debug/capture`, so the auth token is
     // redacted here, once, before any of them sees it (ELEG-186).
     bridge.on('raw', (direction: string, topic: string, data: unknown) => {
+      if (direction === 'sent') this.noteFileDetailRequest(data);
       const entry = {
         direction,
         topic,
@@ -361,7 +359,7 @@ export class StateStore extends EventEmitter {
 
     // Mass flow: volumetric flow in cm³/s * density (g/cm³)
     const activeType = this.getActiveFilamentType();
-    const density = FILAMENT_DENSITY[activeType.toUpperCase()] ?? FILAMENT_DENSITY.PLA;
+    const density = filamentDensity(activeType);
     const flowCm3s = (extrusionRate / 10) * CROSS_SECTION_CM2; // mm→cm for rate, cm² cross-section
     const massFlowRate = flowCm3s * density; // g/s
 
@@ -577,6 +575,7 @@ export class StateStore extends EventEmitter {
     this.thumbnail = null;
     this.thumbnailFailed = false;
     this.fileTotalLayers = null;
+    this.fileDetailRequests.clear();
     this.timelapseList = [];
     this.timelapseUrl = null;
     this.zones = { current: 'outside', previous: 'outside', enteredAt: 0, history: [] };
@@ -639,6 +638,72 @@ export class StateStore extends EventEmitter {
     this.eventLog = [];
   }
 
+  /** Remember which file each 1046 request asked about, keyed by request id (ELEG-214). */
+  private noteFileDetailRequest(msg: unknown): void {
+    if (!msg || typeof msg !== 'object') return;
+    const m = msg as { id?: unknown; method?: unknown; params?: { filename?: unknown } };
+    if (Number(m.method) !== 1046 || typeof m.id !== 'number') return;
+    const filename = m.params?.filename;
+    if (typeof filename !== 'string') return;
+    this.fileDetailRequests.set(m.id, filename);
+    if (this.fileDetailRequests.size > 50) {
+      const oldest = this.fileDetailRequests.keys().next().value;
+      if (oldest !== undefined) this.fileDetailRequests.delete(oldest);
+    }
+  }
+
+  /**
+   * Ask the printer for the active print's file detail (1046), on the storage the file is on
+   * (ELEG-224). The status names the file and not its storage, so the injected resolver
+   * (ELEG-206, wired in `index.ts`) says where it is. Without a resolver, on a failure, or
+   * when the file resolves to the local root under its own name, the request is the bare
+   * one it always was.
+   *
+   * The request is recorded against the status's own filename, not the resolved path, so
+   * ELEG-214's active-file comparison still matches when the path gains a folder.
+   */
+  private requestActiveFileDetail(filename: string): void {
+    const send = (params: Record<string, unknown>): void => {
+      const id = this.bridge.sendCommand(1046, params);
+      if (typeof id === 'number') this.fileDetailRequests.set(id, filename);
+    };
+    const resolve = this.resolveActiveLocation;
+    if (!resolve) {
+      send({ filename });
+      return;
+    }
+    const stillActive = () => this.status?.print_status?.filename === filename;
+    resolve(filename).then(
+      (loc) => {
+        // The print changed while the resolver was answering: do not ask about a stale file.
+        if (!stillActive()) return;
+        const bare = filename.replace(/^\/+/, '');
+        if (loc.storage === 'local' && loc.path === bare) {
+          send({ filename });
+        } else {
+          // Keep the status's own spelling when the resolved path names the same file.
+          send({
+            storage_media: loc.storage,
+            filename: loc.path === bare ? filename : loc.path,
+          });
+        }
+      },
+      () => {
+        if (stillActive()) send({ filename });
+      },
+    );
+  }
+
+  /** True when this 1046 reply answers a request for the file now being printed. */
+  private takeActiveFileDetail(id: unknown): boolean {
+    if (typeof id !== 'number') return false;
+    const requested = this.fileDetailRequests.get(id);
+    if (requested === undefined) return false;
+    this.fileDetailRequests.delete(id);
+    const active = this.status?.print_status?.filename;
+    return !!active && requested === active;
+  }
+
   private handleResponse(method: number, data: Record<string, unknown>): void {
     const result = data.result as Record<string, unknown> | undefined;
     if (!result) return;
@@ -683,6 +748,10 @@ export class StateStore extends EventEmitter {
         break;
       }
       case 1046: {
+        // A 1046 reply is not tied to the active print: a browser asks for any file it opens
+        // in the print dialog. Apply it only when the request (matched by id, since the
+        // reply carries no filename) named the file being printed (ELEG-214).
+        if (!this.takeActiveFileDetail(data.id)) break;
         const layers = (result.TotalLayers ?? result.layer ?? result.total_layer) as
           | number
           | undefined;
@@ -769,9 +838,7 @@ export class StateStore extends EventEmitter {
       this.lastProgressNotified =
         Math.floor(progress / this.progressInterval) * this.progressInterval;
       this.totalLayers = ps?.total_layer ?? 0;
-      if (ps?.filename) {
-        this.bridge.sendCommand(1046, { filename: ps.filename });
-      }
+      if (ps?.filename) this.requestActiveFileDetail(ps.filename);
       // Only reset layer data if it looks stale (last tracked layer is ahead of
       // current, or no data at all). If we're resuming the same print after a
       // restart, keep the accumulated data and just fix the timing baseline so
@@ -916,9 +983,7 @@ export class StateStore extends EventEmitter {
       this.aiChartData = [];
       this._lastExtruderE = 0;
       this._lastExtruderSampleTime = 0;
-      if (ps?.filename) {
-        this.bridge.sendCommand(1046, { filename: ps.filename });
-      }
+      if (ps?.filename) this.requestActiveFileDetail(ps.filename);
       this.emitPrintStarted();
     }
 
