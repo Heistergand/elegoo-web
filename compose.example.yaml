@@ -1,22 +1,24 @@
+name: elegoo-slim
 services:
-  elegoo-web:
-    image: ghcr.io/runnane/elegoo-web:latest
-    # build: .  # Uncomment to build locally instead of pulling
-    container_name: elegoo-web
+  elegoo-web-slim:
+    image: ghcr.io/heistergand/elegoo-web:slim
+    # Track Slim releases; use a matching version tag on both services to pin a release.
+    pull_policy: always
     restart: unless-stopped
     ports:
       - "8088:8088"   # Web UI + API + WebSocket
-      - "7125:7125"   # Moonraker compatibility API
+      # - "7125:7125"   # Moonraker compatibility API
     environment:
       # ── Required ──────────────────────────────────────
-      PRINTER_IP: "192.168.1.150"
+      PRINTER_IP: "${PRINTER_IP:?Set PRINTER_IP in .env}"
 
       # ── Optional: Printer ─────────────────────────────
-      # PRINTER_PASSWORD: "123456"       # Access code (default: 123456)
-      # SERVICE_PORT: "8088"             # Web UI port (default: 8088)
+      PRINTER_PASSWORD: "${PRINTER_PASSWORD:?Set PRINTER_PASSWORD in .env}" # Printer access code
+      SERVICE_PORT: "8088"             # Web UI port (default: 8088)
       # MOONRAKER_PORT: "7125"           # Moonraker compat port (default: 7125)
       # BIND_ADDRESS: "0.0.0.0"          # Interface both servers bind to (default: 0.0.0.0)
-      # CAMERA_ENABLED: "true"           # Camera proxy (default: true)
+      CAMERA_ENABLED: "true"           # Camera proxy (default: true)
+      CONNECTION_PRESETS_API: "false"  # Disable changes to saved printer connections via API
       # CAMERA_URL: ""                   # Override camera URL (default: http://<PRINTER_IP>:8080)
 
       # ── Recommended: write authentication ─────────────
@@ -27,27 +29,27 @@ services:
       # SERVICE_API_KEY: "<your-random-key>"
 
       # ── Optional: Telegram notifications ──────────────
-      # TELEGRAM_BOT_TOKEN: ""
-      # TELEGRAM_CHAT_ID: ""
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TELEGRAM_ALLOWED_CHAT_IDS: "${TELEGRAM_ALLOWED_CHAT_IDS:-}"
       # PROGRESS_INTERVAL: "25"          # Notify every N% (default: 25)
 
       # ── Optional: AI print monitoring ─────────────────
-      # AI_ENABLED: "false"              # Enable AI monitoring (default: false)
-      # AI_LOCAL_ENABLED: "true"         # Local CLIP/SigLIP model (default: true)
-      # AI_LOCAL_MODEL: "Xenova/siglip-base-patch16-224"
-      # AI_VLM_ENABLED: "true"           # Vision LLM analysis (default: FALSE — opt-in;
-      #                                  # AI_ENABLED alone does not turn this on)
-      # AI_VLM_PROVIDER: "ollama"        # ollama or openai (default: ollama)
-      # AI_VLM_BASE_URL: "http://host.docker.internal:11434"
-      #   ⚠ On LINUX, host.docker.internal does not resolve unless you also uncomment the
-      #   `extra_hosts` block below — it is provided automatically only on Docker Desktop
-      #   (macOS/Windows). Without it the VLM fails with a name-resolution error that
-      #   looks nothing like the actual cause. A plain host IP works too.
-      # AI_VLM_MODEL: "llava"
-      # AI_VLM_API_KEY: ""               # Required for openai provider
-      # AI_INTERVAL: "60"                # Seconds between AI checks (default: 60)
-      # AI_ALERT_THRESHOLD: "3"          # Consecutive failures before alert (default: 3)
-      # AI_ALERT_COOLDOWN: "300"         # Seconds between alerts (default: 300)
+      AI_ENABLED: "${AI_ENABLED:-false}" # Enable AI monitoring in .env
+      AI_WORKER_URL: "http://ai-worker:8090" # Used when local AI is enabled
+      AI_LOCAL_ENABLED: "${AI_LOCAL_ENABLED:-false}" # Also start the ai profile
+      AI_LOCAL_MODEL: "${AI_LOCAL_MODEL:-Xenova/siglip-base-patch16-224}"
+      # API-based AI; configure the provider, endpoint, model and key in .env.
+      AI_VLM_ENABLED: "${AI_VLM_ENABLED:-false}"
+      AI_VLM_PROVIDER: "${AI_VLM_PROVIDER:-ollama}"
+      AI_VLM_BASE_URL: "${AI_VLM_BASE_URL:-http://host.docker.internal:11434}"
+      # On Linux, host.docker.internal requires the extra_hosts block below.
+      # A reachable LAN address also works; localhost refers to this container.
+      AI_VLM_MODEL: "${AI_VLM_MODEL:-llava}"
+      AI_VLM_API_KEY: "${AI_VLM_API_KEY:-}"
+      AI_INTERVAL: "${AI_INTERVAL:-60}"                # Seconds between AI checks (default: 60)
+      AI_ALERT_THRESHOLD: "${AI_ALERT_THRESHOLD:-3}"          # Consecutive failures before alert (default: 3)
+      AI_ALERT_COOLDOWN: "${AI_ALERT_COOLDOWN:-300}"         # Seconds between alerts (default: 300)
 
       # ── Optional: Update availability check (read-only, opt-in) ──
       # Off by default: zero outbound requests. When "true", GET /api/update asks the
@@ -57,7 +59,7 @@ services:
       # UPDATE_CHECK_INTERVAL_HOURS: "6" # Cache duration, integer 1-168 (default: 6)
 
       # ── Optional: Data persistence ────────────────────
-      # DATA_DIR: "./data"               # Data directory (default: ./data)
+      DATA_DIR: /app/data               # Data directory (default: ./data)
 
     # Needed on Linux for AI_VLM_BASE_URL=http://host.docker.internal:… (see above).
     # extra_hosts:
@@ -83,14 +85,28 @@ services:
       # Option C: Single host path for everything (easy to access data)
       - ./elegoo-data:/app/data
 
-      # The local CLIP model cache. NOT under /app/data — transformers.js resolves
-      # `.cache/models` relative to the working directory, so it lands at /app/.cache.
-      #
-      # Keep this if AI_LOCAL_ENABLED is true, or the model is re-downloaded from scratch
-      # every time the container is recreated: ~200 MB and about 95 seconds on a decent
-      # connection, considerably worse on a Pi. Measured, not estimated (ELEG-69).
-      # Harmless to leave mounted when local AI is off — it just stays empty.
-      - ./elegoo-model-cache:/app/.cache
-
 # volumes:
 #   elegoo-data:
+
+  ai-worker:
+    # Excluded by default. In .env, set COMPOSE_PROFILES=ai, AI_ENABLED=true
+    # and AI_LOCAL_ENABLED=true to enable local AI with docker compose up -d.
+    # The profile starts this worker; the two AI switches enable its use by the service.
+    profiles: ["ai"]
+    image: ghcr.io/heistergand/elegoo-web-ai:slim
+    pull_policy: always
+    restart: unless-stopped
+    environment:
+      AI_LOCAL_MODEL: "${AI_LOCAL_MODEL:-Xenova/siglip-base-patch16-224}"
+      AI_MODEL_CACHE: /models
+    # Internal service only: do not publish this port to the host.
+    expose:
+      - "8090"
+    volumes:
+      - ./elegoo-model-cache/models:/models
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8090/v1/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      start_period: 120s
+      retries: 3

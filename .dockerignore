@@ -17,3 +17,16 @@ data/moonraker-db.json
 # node_modules. The docker context does not honour VCS ignore rules, so without this every
 # one of them is sent as build context and COPY . . carries it into the build stage (ELEG-88).
 .claude
+
+**/node_modules
+**/.env
+.pnpm-store/
+
+# Personal deployment settings and persisted Compose data.
+compose.yaml
+compose.yml
+compose.ai.yaml
+compose.ai.yml
+compose.sandbox.yaml
+elegoo-data*/
+elegoo-model-cache/
