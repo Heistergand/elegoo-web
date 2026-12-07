@@ -21,3 +21,12 @@ data/moonraker-db.json
 **/node_modules
 **/.env
 .pnpm-store/
+
+# Personal deployment settings and persisted Compose data.
+compose.yaml
+compose.yml
+compose.ai.yaml
+compose.ai.yml
+compose.sandbox.yaml
+elegoo-data*/
+elegoo-model-cache/

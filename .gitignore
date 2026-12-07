@@ -32,3 +32,10 @@ data/
 .claude/scheduled_tasks.lock
 .claude/scheduled_tasks.json
 .pnpm-store/
+
+# Personal Compose configurations (use the tracked examples as templates).
+/compose.yaml
+/compose.yml
+/compose.ai.yaml
+/compose.ai.yml
+/compose.sandbox.yaml

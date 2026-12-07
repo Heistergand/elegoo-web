@@ -67,7 +67,7 @@ docker run -d \
   -p 7125:7125 \
   -e PRINTER_IP=192.168.1.150 \
   -v elegoo-data:/app/data \
-  ghcr.io/heistergand/elegoo-web:latest
+  ghcr.io/runnane/elegoo-web:latest
 ```
 
 Web UI: `http://localhost:8088` · Moonraker API: `http://localhost:7125`
@@ -83,7 +83,7 @@ docker run -d \
   -p 7125:7125 \
   -e PRINTER_IP=192.168.1.150 \
   -v ./elegoo-data:/app/data \
-  ghcr.io/heistergand/elegoo-web:latest
+  ghcr.io/runnane/elegoo-web:latest
 ```
 
 Everything then appears under `./elegoo-data` — `reports/`, `gcode-cache/`, `logs/`,
@@ -165,15 +165,6 @@ docker build -t elegoo-web:slim-checks --target checks .
 docker run --rm --network none elegoo-web:slim-checks
 ```
 
-A ready-to-use sandbox configuration builds the base image and uses a TEST-NET
-printer address, disabled camera/Telegram/AI, separate data volume, and loopback ports:
-
-```bash
-docker compose -f compose.sandbox.yaml up -d --build
-# Open http://localhost:18088 (printer disconnected is expected).
-docker compose -f compose.sandbox.yaml down
-```
-
 The examples already enable local builds. For tests use a TEST-NET printer address,
 disable Telegram, and publish test ports bound to loopback. Never run a second MQTT
 client against the live printer. Windows Docker Desktop supports these Linux images;
@@ -199,8 +190,8 @@ status dropdown, which is the first thing to quote when reporting a problem.
 ### Build Locally
 
 ```bash
-docker build -t ghcr.io/heistergand/elegoo-web:local .
-docker run -d -p 8088:8088 -p 7125:7125 -e PRINTER_IP=192.168.1.150 ghcr.io/heistergand/elegoo-web:local
+docker build -t ghcr.io/runnane/elegoo-web:local .
+docker run -d -p 8088:8088 -p 7125:7125 -e PRINTER_IP=192.168.1.150 ghcr.io/runnane/elegoo-web:local
 ```
 
 A locally built image reports its version as `unknown`, which is expected: the stamp is

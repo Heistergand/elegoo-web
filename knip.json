@@ -9,12 +9,6 @@
     "src/__tests__/setup/*.ts",
     "src/ai-worker/index.ts"
   ],
-  "project": [
-    "src/**/*.ts",
-    "scripts/**/*.ts",
-    "*.config.ts"
-  ],
-  "include": [
-    "files"
-  ]
+  "project": ["src/**/*.ts", "scripts/**/*.ts", "*.config.ts"],
+  "include": ["files"]
 }
