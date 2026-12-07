@@ -186,8 +186,15 @@ These tags describe published registry images, not the locally built example tag
 
 | Tag | What it is |
 |-----|------------|
-| `latest` | the newest build of `main` — use this unless you have a reason not to |
-| `x.y.z`, `x.y` | a specific release, pinned |
+| `latest` | Latest `main` build; not the Slim update channel |
+| `slim` | Latest successfully published Slim release, for both base and AI worker |
+| `x.y.z-slim` | A specific Slim release; use the same version for base and worker |
+| `x.y.z`, `x.y` | Non-Slim release tags |
+
+Slim releases never update `latest` or the non-Slim `x.y` tags. The `slim` channel
+is updated only after both versioned images build successfully. Published version
+tags are kept unchanged; use a digest when an immutable image reference is required.
+Local builds named `elegoo-web-slim:latest` are separate from these registry tags.
 
 Images are built for **linux/amd64 and linux/arm64**, so a Raspberry Pi next to the
 printer works. The base image carries its build stamp — the version shows in the web UI's

@@ -5,7 +5,7 @@ name: Publish image
 # WHY THIS EXISTS
 #
 # There was no publish workflow at all. The only push path in the repo was
-# `pnpm docker:push`, which tagged `:local` — while README.md and
+# `pnpm docker:push`, which tagged `:local` - while README.md and
 # docker-compose.example.yml both tell users to pull `:latest`. So the documented
 # commands could not refresh the tag people are told to use, and `:latest` sat four
 # months stale at v0.2.1 while `main` moved 60 commits ahead. Issue #9 is the result:
@@ -15,27 +15,23 @@ name: Publish image
 # So publishing is automated and tied to the tag that is being released, rather than
 # depending on someone remembering to run docker push from a laptop.
 #
-# WHAT PUBLISHES WHEN
-#
-#   push to main     → latest
-#   push tag v*      → x.y.z, x.y, latest      (a release)
-#   workflow_dispatch→ whatever the ref implies
-#
-# `latest` tracks MAIN. It originally tracked the newest release tag, on the reasoning
-# that `:latest` should mean "released on purpose" — which is right in a repo that cuts
-# releases, and wrong in this one. The last tag here is v0.2.1 from 2026-04-14, so that
-# policy left `latest` frozen on April code: precisely the failure this workflow was
-# added to fix, where three people opened issue #9 over a stale image (ELEG-75).
-#
-# A promise nothing enforces is just a way for the tag to rot, and a stale `latest` is
-# worse than a moving one because users cannot tell. If a release cadence is ever
-# established, revisit — the semver tags below already publish on `v*`.
+# TAG POLICY
+# main owns :latest. Slim release tags publish only their full version.
+# Once both release images succeed, promote-slim updates :slim for both images.
+# Manual promotion reuses existing manifests without rebuilding or moving Git tags.
+# Never repoint a published version tag; publish a new version instead.
 
 on:
   push:
     tags: ['v*']
     branches: [main]
   workflow_dispatch:
+    inputs:
+      promote_tag:
+        description: 'Existing Slim tag to promote without rebuilding (e.g. v1.3.0-slim); leave empty for a build'
+        type: string
+        required: false
+        default: ''
 
 concurrency:
   group: publish-${{ github.ref }}
@@ -43,6 +39,7 @@ concurrency:
 
 jobs:
   publish:
+    if: ${{ inputs.promote_tag == '' }}
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -74,25 +71,28 @@ jobs:
       - id: describe
         run: |
           # fetch-depth 0 above is what makes `git describe` meaningful.
-          echo "value=$(git describe --tags --always --dirty 2>/dev/null || echo '')" >> "$GITHUB_OUTPUT"
-          echo "version=$(node -p "require('./package.json').version")" >> "$GITHUB_OUTPUT"
-          echo "now=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          {
+            echo "value=$(git describe --tags --always --dirty 2>/dev/null || echo '')"
+            echo "version=$(node -p "require('./package.json').version")"
+            echo "now=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
 
       - id: meta
         uses: docker/metadata-action@v6
         with:
           images: ghcr.io/${{ github.repository }}${{ matrix.suffix }}
+          flavor: latest=false
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v') }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !contains(github.ref_name, '-slim') }}
+            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
 
       - uses: docker/build-push-action@v7
         with:
           context: .
           target: ${{ matrix.target }}
           # arm64 as well as amd64: this service runs next to a printer, and that host
-          # is very often a Raspberry Pi. Built under QEMU, so it is slow — but a user
+          # is very often a Raspberry Pi. Built under QEMU, so it is slow - but a user
           # on a Pi cannot use an amd64-only image at all.
           platforms: linux/amd64,linux/arm64
           push: true
@@ -100,7 +100,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=${{ matrix.target }}
           cache-to: type=gha,mode=max,scope=${{ matrix.target }}
-          # So the image can say which build it is — the UI renders this as x.y.z+aa
+          # So the image can say which build it is - the UI renders this as x.y.z+aa
           # (ELEG-48), and it is the first thing to ask when a stranger files an issue.
           build-args: |
             BUILD_COMMIT=${{ github.sha }}
@@ -109,18 +109,69 @@ jobs:
             BUILD_TIME=${{ steps.describe.outputs.now }}
 
       - name: Summarise what was pushed
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           {
             echo "### Pushed"
             echo
             echo '```'
-            echo "${{ steps.meta.outputs.tags }}"
+            echo "$IMAGE_TAGS"
             echo '```'
             echo
-            echo "Verify an anonymous pull actually works — the package must also be"
+            echo "Verify an anonymous pull actually works - the package must also be"
             echo "**public** in its own settings, which is separate from repo access:"
             echo
             echo '```bash'
-            echo "docker pull ghcr.io/${{ github.repository }}${{ matrix.suffix }}:latest"
+            while IFS= read -r image; do echo "docker pull $image"; done <<< "$IMAGE_TAGS"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  promote-slim:
+    needs: publish
+    if: >-
+      ${{ always() && !cancelled() &&
+          ((needs.publish.result == 'success' && startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-slim')) ||
+           (needs.publish.result == 'skipped' && github.event_name == 'workflow_dispatch' && inputs.promote_tag != '')) }}
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-slim-channel
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Promote existing release manifests to slim
+        env:
+          RELEASE_TAG: ${{ inputs.promote_tag || github.ref_name }}
+          REPOSITORY: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-slim(\.[0-9]+)?$ ]] || {
+            echo 'Expected a Slim release tag such as v1.3.0-slim' >&2
+            exit 1
+          }
+          repository="ghcr.io/${REPOSITORY,,}"
+          version="${RELEASE_TAG#v}"
+          # Resolve both sources before updating either channel tag.
+          digests=()
+          for suffix in '' '-ai'; do
+            digest="$(docker buildx imagetools inspect "$repository$suffix:$version" --format '{{json .Manifest}}' | jq -r '.digest')"
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            digests+=("$digest")
+          done
+          i=0
+          for suffix in '' '-ai'; do
+            docker buildx imagetools create --tag "$repository$suffix:slim" "$repository$suffix@${digests[$i]}"
+            actual="$(docker buildx imagetools inspect "$repository$suffix:slim" --format '{{json .Manifest}}' | jq -r '.digest')"
+            test "$actual" = "${digests[$i]}"
+            echo "Published $repository$suffix:slim from $version ($actual)" >> "$GITHUB_STEP_SUMMARY"
+            i=$((i + 1))
+          done
