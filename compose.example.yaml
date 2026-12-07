@@ -1,8 +1,8 @@
 name: elegoo-slim
 services:
-  elegoo-web:
+  elegoo-web-slim:
     image: elegoo-web-slim:latest
-    # Build locally; use a published registry image and change pull_policy to pull instead.
+    # Build locally; for registry images remove build and set pull_policy: always.
     build:
       context: .
       target: base
@@ -13,10 +13,10 @@ services:
       # - "7125:7125"   # Moonraker compatibility API
     environment:
       # ── Required ──────────────────────────────────────
-      PRINTER_IP: "192.168.1.150"
+      PRINTER_IP: "${PRINTER_IP:?Set PRINTER_IP in .env}"
 
       # ── Optional: Printer ─────────────────────────────
-      PRINTER_PASSWORD: "123456"       # Access code (default: 123456)
+      PRINTER_PASSWORD: "${PRINTER_PASSWORD:?Set PRINTER_PASSWORD in .env}" # Printer access code
       SERVICE_PORT: "8088"             # Web UI port (default: 8088)
       # MOONRAKER_PORT: "7125"           # Moonraker compat port (default: 7125)
       # BIND_ADDRESS: "0.0.0.0"          # Interface both servers bind to (default: 0.0.0.0)
@@ -32,27 +32,27 @@ services:
       # SERVICE_API_KEY: "<your-random-key>"
 
       # ── Optional: Telegram notifications ──────────────
-      TELEGRAM_BOT_TOKEN: ""
-      TELEGRAM_CHAT_ID: ""
+      TELEGRAM_BOT_TOKEN: "${TELEGRAM_BOT_TOKEN:-}"
+      TELEGRAM_CHAT_ID: "${TELEGRAM_CHAT_ID:-}"
+      TELEGRAM_ALLOWED_CHAT_IDS: "${TELEGRAM_ALLOWED_CHAT_IDS:-}"
       # PROGRESS_INTERVAL: "25"          # Notify every N% (default: 25)
 
       # ── Optional: AI print monitoring ─────────────────
-      AI_ENABLED: "true"
-      AI_LOCAL_ENABLED: "true"
-      AI_WORKER_URL: "http://ai-worker:8090"
-      # AI_VLM_ENABLED: "true"           # Vision LLM analysis (default: FALSE — opt-in;
-      #                                  # AI_ENABLED alone does not turn this on)
-      # AI_VLM_PROVIDER: "ollama"        # ollama or openai (default: ollama)
-      # AI_VLM_BASE_URL: "http://host.docker.internal:11434"
-      #   ⚠ On LINUX, host.docker.internal does not resolve unless you also uncomment the
-      #   `extra_hosts` block below — it is provided automatically only on Docker Desktop
-      #   (macOS/Windows). Without it the VLM fails with a name-resolution error that
-      #   looks nothing like the actual cause. A plain host IP works too.
-      # AI_VLM_MODEL: "llava"
-      # AI_VLM_API_KEY: ""               # Required for openai provider
-      # AI_INTERVAL: "60"                # Seconds between AI checks (default: 60)
-      # AI_ALERT_THRESHOLD: "3"          # Consecutive failures before alert (default: 3)
-      # AI_ALERT_COOLDOWN: "300"         # Seconds between alerts (default: 300)
+      AI_ENABLED: "${AI_ENABLED:-false}" # Enable AI monitoring in .env
+      AI_WORKER_URL: "http://ai-worker:8090" # Used when local AI is enabled
+      AI_LOCAL_ENABLED: "${AI_LOCAL_ENABLED:-false}" # Also start the ai profile
+      AI_LOCAL_MODEL: "${AI_LOCAL_MODEL:-Xenova/siglip-base-patch16-224}"
+      # API-based AI; configure the provider, endpoint, model and key in .env.
+      AI_VLM_ENABLED: "${AI_VLM_ENABLED:-false}"
+      AI_VLM_PROVIDER: "${AI_VLM_PROVIDER:-ollama}"
+      AI_VLM_BASE_URL: "${AI_VLM_BASE_URL:-http://host.docker.internal:11434}"
+      # On Linux, host.docker.internal requires the extra_hosts block below.
+      # A reachable LAN address also works; localhost refers to this container.
+      AI_VLM_MODEL: "${AI_VLM_MODEL:-llava}"
+      AI_VLM_API_KEY: "${AI_VLM_API_KEY:-}"
+      AI_INTERVAL: "${AI_INTERVAL:-60}"                # Seconds between AI checks (default: 60)
+      AI_ALERT_THRESHOLD: "${AI_ALERT_THRESHOLD:-3}"          # Consecutive failures before alert (default: 3)
+      AI_ALERT_COOLDOWN: "${AI_ALERT_COOLDOWN:-300}"         # Seconds between alerts (default: 300)
 
       # ── Optional: Update availability check (read-only, opt-in) ──
       # Off by default: zero outbound requests. When "true", GET /api/update asks the
@@ -92,7 +92,10 @@ services:
 #   elegoo-data:
 
   ai-worker:
-    # No profile: this complete configuration starts the worker by default.
+    # Excluded by default. In .env, set COMPOSE_PROFILES=ai, AI_ENABLED=true
+    # and AI_LOCAL_ENABLED=true to enable local AI with docker compose up -d.
+    # The profile starts this worker; the two AI switches enable its use by the service.
+    profiles: ["ai"]
     image: elegoo-web-ai:latest
     build:
       context: .
@@ -100,7 +103,7 @@ services:
     pull_policy: never
     restart: unless-stopped
     environment:
-      AI_LOCAL_MODEL: "Xenova/siglip-base-patch16-224"
+      AI_LOCAL_MODEL: "${AI_LOCAL_MODEL:-Xenova/siglip-base-patch16-224}"
       AI_MODEL_CACHE: /models
     # Internal service only: do not publish this port to the host.
     expose:
