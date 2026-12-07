@@ -57,17 +57,36 @@ See [CC2 Protocol Documentation](https://github.com/danielcherubini/elegoo-homea
 
 ## Docker
 
-### Quick Start (docker run)
+For this Slim fork, [Docker Compose](#docker-compose) is the recommended setup.
+It pulls the slim base image and adds the AI worker only when enabled in `.env`.
+For a new checkout:
+
+```bash
+git clone --branch Slim --single-branch https://github.com/Heistergand/elegoo-web.git
+cd elegoo-web
+```
+
+### Quick Start (docker run, without AI)
+
+Create your settings file once, or keep and edit an existing one:
+
+```bash
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD.
+```
+
+The following alternatives run only the base service. Use Compose for local AI.
 
 ```bash
 docker run -d \
-  --name elegoo-web \
+  --name elegoo-web-slim \
   --restart unless-stopped \
   -p 8088:8088 \
   -p 7125:7125 \
-  -e PRINTER_IP=192.168.1.150 \
+  --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
   -v elegoo-data:/app/data \
-  ghcr.io/runnane/elegoo-web:latest
+  ghcr.io/heistergand/elegoo-web:slim
 ```
 
 Web UI: `http://localhost:8088` · Moonraker API: `http://localhost:7125`
@@ -77,13 +96,14 @@ To keep the data on a host path you can browse, instead of a named volume:
 ```bash
 mkdir -p ./elegoo-data
 docker run -d \
-  --name elegoo-web \
+  --name elegoo-web-slim \
   --restart unless-stopped \
   -p 8088:8088 \
   -p 7125:7125 \
-  -e PRINTER_IP=192.168.1.150 \
+  --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
   -v ./elegoo-data:/app/data \
-  ghcr.io/runnane/elegoo-web:latest
+  ghcr.io/heistergand/elegoo-web:slim
 ```
 
 Everything then appears under `./elegoo-data` — `reports/`, `gcode-cache/`, `logs/`,
@@ -208,9 +228,17 @@ status dropdown, which is the first thing to quote when reporting a problem.
 ### Build Locally
 
 ```bash
-docker build -t ghcr.io/runnane/elegoo-web:local .
-docker run -d -p 8088:8088 -p 7125:7125 -e PRINTER_IP=192.168.1.150 ghcr.io/runnane/elegoo-web:local
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD.
+docker build --target base -t elegoo-web:slim-local .
+docker run -d --name elegoo-web-slim --restart unless-stopped \
+  -p 8088:8088 -p 7125:7125 --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
+  -v elegoo-data:/app/data elegoo-web:slim-local
 ```
+
+This builds the checked-out Slim source and starts it without AI. The resulting
+image is stored locally; nothing is published to a registry.
 
 A locally built image reports its version as `unknown`, which is expected: the stamp is
 supplied by the publish workflow, not by `docker build`.
@@ -309,9 +337,14 @@ on every request, so the slicer's "Test" button tells you whether the key is rig
 - pnpm 12. The exact version is pinned by `packageManager` in `package.json`. A pnpm 10 or 11 global switches to it by itself; a different pnpm 12+ global does not, and `pnpm gates` fails on a major mismatch.
 - An Elegoo CC2 printer on the same network, set to **LAN-only mode**
 
-## Quick Start
+## Development Quick Start
+
+Run these commands from the Slim checkout. Unlike the production base image,
+a development install includes the worker dependencies too.
 
 ```bash
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD; AI is disabled by default.
 pnpm install
 pnpm dev
 ```
@@ -338,11 +371,21 @@ Production output goes to `dist/`. The service serves it automatically on port 8
 
 ## Releasing
 
-Releases are cut by the **Release** workflow (Actions → Release → Run workflow, or
-`gh workflow run release.yml -f increment=auto`). It runs the gates, bumps the version,
-writes `CHANGELOG.md` from the conventional commit subjects since the last tag, tags,
-publishes the GitHub release, and then builds the `ghcr.io` image for that tag. Tick
-`dry_run` to preview the version and changelog without writing anything.
+For this fork, cut Slim releases from the tested `Slim` branch. Do not use the
+inherited `release.yml` workflow for this: it explicitly checks out `main`.
+
+1. Update `Slim`, confirm a clean working tree, and run `pnpm gates`.
+2. Choose a new, unused tag in the form `vX.Y.Z-slim`. Check existing remote tags
+   and releases first; do not move or overwrite a previously published version.
+3. Create an annotated tag on the tested Slim commit and push that tag to the fork.
+4. Wait for the **Publish image** workflow to build both base and AI worker images
+   for amd64 and arm64. After both builds succeed, it updates their `:slim` aliases.
+   Slim releases do not change the `:latest` channel, which belongs to `main`.
+5. Verify both versioned images are accessible, then publish the GitHub release
+   for the same tag with English release notes and any upgrade instructions.
+
+Publishing a release does not update running installations. Users pull the images
+and recreate their containers separately.
 
 Every pull request is checked for a conventional subject (`feat(ui): …`, `fix: …`,
 `chore(deps): …`) so that nothing merges that the changelog would then leave out.
