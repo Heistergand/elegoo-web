@@ -1,12 +1,9 @@
 name: elegoo-slim
 services:
   elegoo-web-slim:
-    image: elegoo-web-slim:latest
-    # Build locally; for registry images remove build and set pull_policy: always.
-    build:
-      context: .
-      target: base
-    pull_policy: never
+    image: ghcr.io/heistergand/elegoo-web:slim
+    # Track Slim releases; use a matching version tag on both services to pin a release.
+    pull_policy: always
     restart: unless-stopped
     ports:
       - "8088:8088"   # Web UI + API + WebSocket
@@ -96,11 +93,8 @@ services:
     # and AI_LOCAL_ENABLED=true to enable local AI with docker compose up -d.
     # The profile starts this worker; the two AI switches enable its use by the service.
     profiles: ["ai"]
-    image: elegoo-web-ai:latest
-    build:
-      context: .
-      target: ai-worker
-    pull_policy: never
+    image: ghcr.io/heistergand/elegoo-web-ai:slim
+    pull_policy: always
     restart: unless-stopped
     environment:
       AI_LOCAL_MODEL: "${AI_LOCAL_MODEL:-Xenova/siglip-base-patch16-224}"

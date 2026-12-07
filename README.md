@@ -117,7 +117,7 @@ these in `compose.yaml` if another installation already uses them.
 `AI_ENABLED`, `AI_LOCAL_ENABLED`, and `AI_VLM_ENABLED` switches false. Run:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 **With local CPU AI:** set `COMPOSE_PROFILES=ai`, `AI_ENABLED=true` and
@@ -125,7 +125,7 @@ docker compose up -d --build
 then run:
 
 ```bash
-docker compose up -d --build
+docker compose up -d
 ```
 
 The `ai` profile adds the worker; it does not change the web service's environment.
@@ -135,12 +135,17 @@ With `COMPOSE_PROFILES=ai` still set, use `docker compose down` to stop both con
 To disable local AI later, run that command first, clear `COMPOSE_PROFILES`, set both switches false, and
 start again. Data and model-cache directories are retained.
 
-The example builds `elegoo-web-slim:latest` and `elegoo-web-ai:latest` locally with
-`pull_policy: never`. To use published images, replace the image names with matching
-versioned registry references, remove both `build` blocks, and set
-`pull_policy: always`. Then run `docker compose pull` and
-`docker compose up -d --no-build`. The profile in `.env` also selects the worker
-for `pull` and `build`. Check that the selected release provides both images.
+The example pulls `ghcr.io/heistergand/elegoo-web:slim` and, only when the `ai`
+profile is enabled, `ghcr.io/heistergand/elegoo-web-ai:slim`. With `pull_policy: always`,
+`docker compose up -d` checks the registry for the current Slim release.
+`docker compose pull` downloads the selected images without starting containers.
+No local build is required. To pin a release, replace `:slim` on both images with
+the same version, such as `:1.3.0-slim`.
+
+The Git branch does not select Docker images. Updating this repository updates the
+example, but does not change your ignored personal `compose.yaml`. Existing users
+must update its image references, remove local `build` blocks and set
+`pull_policy: always`, keeping their own ports, data mounts and settings.
 
 The base image contains no Transformers/ONNX runtime. It retains the camera overlay,
 motion detection, notifications, and printer APIs. Only the base service connects
