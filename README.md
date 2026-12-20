@@ -57,17 +57,36 @@ See [CC2 Protocol Documentation](https://github.com/danielcherubini/elegoo-homea
 
 ## Docker
 
-### Quick Start (docker run)
+For this Slim fork, [Docker Compose](#docker-compose) is the recommended setup.
+It pulls the slim base image and adds the AI worker only when enabled in `.env`.
+For a new checkout:
+
+```bash
+git clone --branch Slim --single-branch https://github.com/Heistergand/elegoo-web.git
+cd elegoo-web
+```
+
+### Quick Start (docker run, without AI)
+
+Create your settings file once, or keep and edit an existing one:
+
+```bash
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD.
+```
+
+The following alternatives run only the base service. Use Compose for local AI.
 
 ```bash
 docker run -d \
-  --name elegoo-web \
+  --name elegoo-web-slim \
   --restart unless-stopped \
   -p 8088:8088 \
   -p 7125:7125 \
-  -e PRINTER_IP=192.168.1.150 \
+  --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
   -v elegoo-data:/app/data \
-  ghcr.io/runnane/elegoo-web:latest
+  ghcr.io/heistergand/elegoo-web:slim
 ```
 
 Web UI: `http://localhost:8088` · Moonraker API: `http://localhost:7125`
@@ -77,13 +96,14 @@ To keep the data on a host path you can browse, instead of a named volume:
 ```bash
 mkdir -p ./elegoo-data
 docker run -d \
-  --name elegoo-web \
+  --name elegoo-web-slim \
   --restart unless-stopped \
   -p 8088:8088 \
   -p 7125:7125 \
-  -e PRINTER_IP=192.168.1.150 \
+  --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
   -v ./elegoo-data:/app/data \
-  ghcr.io/runnane/elegoo-web:latest
+  ghcr.io/heistergand/elegoo-web:slim
 ```
 
 Everything then appears under `./elegoo-data` — `reports/`, `gcode-cache/`, `logs/`,
@@ -97,47 +117,138 @@ Everything then appears under `./elegoo-data` — `reports/`, `gcode-cache/`, `l
 
 ### Docker Compose
 
-Copy the example file and edit your printer IP:
+Copy the single Compose template and create your local settings file:
 
 ```bash
-cp docker-compose.example.yml docker-compose.yml
-# Edit PRINTER_IP in docker-compose.yml
+cp compose.example.yaml compose.yaml
+cp .env.example .env  # New installations only; keep an existing .env.
+vim .env             # Set PRINTER_IP and PRINTER_PASSWORD.
+```
+
+The template reads printer credentials, Telegram settings, `AI_ENABLED`,
+`AI_LOCAL_ENABLED`, `AI_LOCAL_MODEL`, and the `AI_VLM_*` settings from `.env`.
+Compose itself reads `COMPOSE_PROFILES` from the same file. Other optional settings are
+shown as comments in the Compose file; uncomment and configure them there.
+Keep your personal `compose.yaml` and `.env` out of Git (both are ignored).
+The default host port is 8088 and the data directory is `./elegoo-data`; adjust
+these in `compose.yaml` if another installation already uses them.
+
+**Without AI (default):** leave `COMPOSE_PROFILES` empty and all three
+`AI_ENABLED`, `AI_LOCAL_ENABLED`, and `AI_VLM_ENABLED` switches false. Run:
+
+```bash
 docker compose up -d
 ```
 
-See [`docker-compose.example.yml`](docker-compose.example.yml) for all available environment variables (Telegram, AI monitoring, camera, etc.).
+**With local CPU AI:** set `COMPOSE_PROFILES=ai`, `AI_ENABLED=true` and
+`AI_LOCAL_ENABLED=true` in `.env`,
+then run:
+
+```bash
+docker compose up -d
+```
+
+The `ai` profile adds the worker; it does not change the web service's environment.
+The base image is identical in both modes. Model selection comes from the same
+`AI_LOCAL_MODEL` variable for both services, so they stay aligned.
+With `COMPOSE_PROFILES=ai` still set, use `docker compose down` to stop both containers.
+To disable local AI later, run that command first, clear `COMPOSE_PROFILES`, set both switches false, and
+start again. Data and model-cache directories are retained.
+
+The example pulls `ghcr.io/heistergand/elegoo-web:slim` and, only when the `ai`
+profile is enabled, `ghcr.io/heistergand/elegoo-web-ai:slim`. With `pull_policy: always`,
+`docker compose up -d` checks the registry for the current Slim release.
+`docker compose pull` downloads the selected images without starting containers.
+No local build is required. To pin a release, replace `:slim` on both images with
+the same version, such as `:1.3.0-slim`.
+
+The Git branch does not select Docker images. Updating this repository updates the
+example, but does not change your ignored personal `compose.yaml`. Existing users
+must update its image references, remove local `build` blocks and set
+`pull_policy: always`, keeping their own ports, data mounts and settings.
+
+The base image contains no Transformers/ONNX runtime. It retains the camera overlay,
+motion detection, notifications, and printer APIs. Only the base service connects
+to printer MQTT. The worker performs classification over the private Compose
+network, receives no printer credentials, and reports loading/ready/error through
+`/v1/health`. Do not publish its unauthenticated port to the host.
+
+Model weights are downloaded on worker startup, not bundled in either image.
+`./elegoo-model-cache/models` is mounted at `/models` and persists them across
+container recreation. This reuses the old container's `./elegoo-model-cache` mount
+at `/app/.cache`. Keep the cache when upgrading. After a failed model download,
+check worker logs and restart the worker to retry.
+
+For external VLM without local inference, set `AI_ENABLED=true` and
+`AI_LOCAL_ENABLED=false`, `AI_VLM_ENABLED=true`, and leave `COMPOSE_PROFILES` empty
+in `.env`. Configure `AI_VLM_PROVIDER`, `AI_VLM_BASE_URL`, `AI_VLM_MODEL`, and
+`AI_VLM_API_KEY` there, then use the same `docker compose up -d` command.
+No local worker or model download is needed. The API can be a cloud service or
+your own Ollama server; its address must be reachable from the container.
+Non-Docker installations need a separate worker for local AI:
+`AI_MODEL_CACHE=./data/models pnpm ai:worker`; configure `AI_WORKER_URL` in the base
+service (default `http://127.0.0.1:8090`).
+
+Isolated development verification (no real printer):
+
+```bash
+docker build -t elegoo-web:slim --target base .
+docker build -t elegoo-web-ai:slim --target ai-worker .
+docker build -t elegoo-web:slim-checks --target checks .
+docker run --rm --network none elegoo-web:slim-checks
+```
+
+For service tests use a TEST-NET printer address, disable Telegram, and bind test
+ports to loopback. Never run a second MQTT client against the live printer.
+Windows Docker Desktop supports these Linux images; Git Bash users may need
+`MSYS_NO_PATHCONV=1` when passing Linux paths to `docker run`.
+The publish matrix builds both images for amd64 and arm64. Development installs
+include worker dependencies; production installs are filtered per workspace package.
 
 ### Image tags
 
+These tags describe published registry images, not the locally built example tags.
+
 | Tag | What it is |
 |-----|------------|
-| `latest` | the newest build of `main` — use this unless you have a reason not to |
-| `x.y.z`, `x.y` | a specific release, pinned |
+| `latest` | Latest `main` build; not the Slim update channel |
+| `slim` | Latest successfully published Slim release, for both base and AI worker |
+| `x.y.z-slim` | A specific Slim release; use the same version for base and worker |
+| `x.y.z`, `x.y` | Non-Slim release tags |
+
+Slim releases never update `latest` or the non-Slim `x.y` tags. The `slim` channel
+is updated only after both versioned images build successfully. Published version
+tags are kept unchanged; use a digest when an immutable image reference is required.
+Local builds named `elegoo-web-slim:latest` are separate from these registry tags.
 
 Images are built for **linux/amd64 and linux/arm64**, so a Raspberry Pi next to the
-printer works. Each image carries its own build stamp — the version shows in the web UI's
+printer works. The base image carries its build stamp — the version shows in the web UI's
 status dropdown, which is the first thing to quote when reporting a problem.
 
 ### Build Locally
 
 ```bash
-docker build -t ghcr.io/runnane/elegoo-web:local .
-docker run -d -p 8088:8088 -p 7125:7125 -e PRINTER_IP=192.168.1.150 ghcr.io/runnane/elegoo-web:local
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD.
+docker build --target base -t elegoo-web:slim-local .
+docker run -d --name elegoo-web-slim --restart unless-stopped \
+  -p 8088:8088 -p 7125:7125 --env-file .env \
+  -e AI_ENABLED=false -e AI_LOCAL_ENABLED=false -e AI_VLM_ENABLED=false \
+  -v elegoo-data:/app/data elegoo-web:slim-local
 ```
+
+This builds the checked-out Slim source and starts it without AI. The resulting
+image is stored locally; nothing is published to a registry.
 
 A locally built image reports its version as `unknown`, which is expected: the stamp is
 supplied by the publish workflow, not by `docker build`.
 
-### If you enable local AI (`AI_LOCAL_ENABLED`)
+### Local AI model cache
 
-Mount a volume at **`/app/.cache`** as well. The CLIP model cache lives there, not under
-`/app/data`, because transformers.js resolves its cache path relative to the working
-directory. Without that volume the model is re-downloaded every time the container is
-recreated — about 200 MB and roughly 95 seconds here, and a good deal slower on a Pi.
-
-```bash
--v elegoo-model-cache:/app/.cache
-```
+The optional worker stores models at `/models`; the Compose example mounts
+`./elegoo-model-cache/models` there. Keep this volume across container recreation
+so the worker does not download the model again. The base container needs no model
+cache mount.
 
 ### Environment Variables
 
@@ -167,7 +278,8 @@ recreated — about 200 MB and roughly 95 seconds here, and a good deal slower o
 | `AI_VLM_BASE_URL` | `http://localhost:11434` | VLM API endpoint (ollama's default port) |
 | `AI_VLM_MODEL` | `llava` | VLM model name |
 | `AI_LOCAL_ENABLED` | `true` | Enable local SigLIP zero-shot classification |
-| `AI_LOCAL_MODEL` | `Xenova/siglip-base-patch16-224` | Local classification model |
+| `AI_WORKER_URL` | `http://127.0.0.1:8090` | Optional local-inference worker endpoint; Compose example uses `http://ai-worker:8090` |
+| `AI_LOCAL_MODEL` | `Xenova/siglip-base-patch16-224` | Local classification model; must match the worker |
 | `AI_INTERVAL` | `60` | Seconds between AI analysis |
 | `AI_ALERT_THRESHOLD` | `3` | Consecutive alerts before notification |
 | `AI_ALERT_COOLDOWN` | `300` | Seconds between alert notifications |
@@ -225,9 +337,14 @@ on every request, so the slicer's "Test" button tells you whether the key is rig
 - pnpm 12. The exact version is pinned by `packageManager` in `package.json`. A pnpm 10 or 11 global switches to it by itself; a different pnpm 12+ global does not, and `pnpm gates` fails on a major mismatch.
 - An Elegoo CC2 printer on the same network, set to **LAN-only mode**
 
-## Quick Start
+## Development Quick Start
+
+Run these commands from the Slim checkout. Unlike the production base image,
+a development install includes the worker dependencies too.
 
 ```bash
+test -f .env || cp .env.example .env
+vim .env  # Set PRINTER_IP and PRINTER_PASSWORD; AI is disabled by default.
 pnpm install
 pnpm dev
 ```
@@ -254,11 +371,21 @@ Production output goes to `dist/`. The service serves it automatically on port 8
 
 ## Releasing
 
-Releases are cut by the **Release** workflow (Actions → Release → Run workflow, or
-`gh workflow run release.yml -f increment=auto`). It runs the gates, bumps the version,
-writes `CHANGELOG.md` from the conventional commit subjects since the last tag, tags,
-publishes the GitHub release, and then builds the `ghcr.io` image for that tag. Tick
-`dry_run` to preview the version and changelog without writing anything.
+For this fork, cut Slim releases from the tested `Slim` branch. Do not use the
+inherited `release.yml` workflow for this: it explicitly checks out `main`.
+
+1. Update `Slim`, confirm a clean working tree, and run `pnpm gates`.
+2. Choose a new, unused tag in the form `vX.Y.Z-slim`. Check existing remote tags
+   and releases first; do not move or overwrite a previously published version.
+3. Create an annotated tag on the tested Slim commit and push that tag to the fork.
+4. Wait for the **Publish image** workflow to build both base and AI worker images
+   for amd64 and arm64. After both builds succeed, it updates their `:slim` aliases.
+   Slim releases do not change the `:latest` channel, which belongs to `main`.
+5. Verify both versioned images are accessible, then publish the GitHub release
+   for the same tag with English release notes and any upgrade instructions.
+
+Publishing a release does not update running installations. Users pull the images
+and recreate their containers separately.
 
 Every pull request is checked for a conventional subject (`feat(ui): …`, `fix: …`,
 `chore(deps): …`) so that nothing merges that the changelog would then leave out.
